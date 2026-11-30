@@ -39,7 +39,7 @@ Wine source: [`The412Banner/proton-wine`](https://github.com/The412Banner/proton
 _Formerly Banner-Proton; releases up to 11-7.2 used the old name._
 
 <details>
-<summary><b>Pins (11-14.1)</b></summary>
+<summary><b>Pins (11-14.2)</b></summary>
 
 | Component | Commit |
 |---|---|
@@ -63,6 +63,13 @@ which FEX does itself now (partial instruction fault decoding, FEX `b65c96b7` an
 `0013` are re-placed on the new FEX code; the NuGet onnxruntime workaround for piper (#37) is gone because
 GE-Proton11-14 builds piper-phonemize itself. Not taken from GE-Proton11-14 for now: d8vk and D7VK as the default for
 D3D8 and 32-bit ddraw games; `PROTON_DXVK_D3D8=1` and `PROTON_USE_D7VK=1` turn them on, as in 11-12.
+
+11-14.2 is 11-14.1 plus two Wine fixes. `patches/wine-hotfixes/pending/services-windows-pipe-timeout.patch`: services.exe
+gives a service 30 seconds to reach `StartServiceCtrlDispatcher`, as Windows does, instead of 10, and reads
+`ServicesPipeTimeout` stored as a DWORD, so launcher services that start slowly under emulation are no longer killed and
+restarted in a loop (PR #48). `patches/wine-hotfixes/pending/winebus-preserve-signal-handlers-when-initializing-sdl.patch`:
+SDL no longer replaces winedevice.exe's default SIGTERM action, so the process tree ends when the session closes it
+(backport of the upstream Wine fix, PR #47).
 
 11-12.1 moves to GE-Proton11-12 and carries every fix of 11-11.11 below: tiers 3–7 and the offscreen-check cache are
 cherry-picked onto `banner-proton/11.12` unchanged except the esync tier (ported, see tier 5), and the deferred
