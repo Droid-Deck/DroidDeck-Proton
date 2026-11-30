@@ -30,6 +30,7 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-get-context-null.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-futex-entry-pool.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-fill-hybrid-pointers-in-image-copies.patch"
 apply "$root/patches/wine-hotfixes/pending/winebus-preserve-signal-handlers-when-initializing-sdl.patch"
+apply "$root/patches/wine-hotfixes/pending/services-windows-pipe-timeout.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   cd "$root/FEX"
   for p in "$root"/patches/fex/*.patch; do
