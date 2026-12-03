@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Thu, 3 Dec 2026 01:00:00 -0500
+Subject: [PATCH] ntdll: Treat syscalls from host code outside Wine views as native.
+
+With native syscall hacks on, a syscall trapped from above 0x700000000000
+re-arms syscall user dispatch so host code there keeps making Linux
+syscalls. On a 47-bit host all host libraries live in that range. On hosts
+with a smaller address space they sit lower, so a host library loaded at
+run time, such as the module Easy Anti-Cheat loads from a memfd, traps and
+its Linux syscalls are dispatched as NT syscalls.
+
+Treat a trapped syscall as native when its address is in no Wine view, and
+widen the re-armed range to cover it. On 47-bit hosts the range is
+unchanged.
+---
+ dlls/ntdll/unix/signal_x86_64.c |  5 +++--
+ dlls/ntdll/unix/unix_private.h  |  1 +
+ dlls/ntdll/unix/virtual.c       | 15 +++++++++++++++
+ 3 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2858,10 +2858,11 @@
+         RIP_sig(ucontext) -= 2;  /* retry the syscall */
+         return;
+     }
+-    if (hack_native_syscalls && (RIP_sig(ucontext) >> 32) > 0x7000)
++    if (hack_native_syscalls && ((RIP_sig(ucontext) >> 32) > 0x7000 || virtual_is_host_address( (void *)RIP_sig(ucontext) )))
+     {
+         struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
+-        uintptr_t start = min( 0x700100000000, libc_addr ), end = max( 0x7fffffff0000, libc_addr + libc_size );
++        uintptr_t start = min( min( 0x700100000000, libc_addr ), RIP_sig(ucontext) & ~(uintptr_t)0xfff );
++        uintptr_t end = max( 0x7fffffff0000, libc_addr + libc_size );
+ 
+         TRACE_(seh)( "handling native syscall.\n" );
+         prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, start, end - start, &thread_data->syscall_dispatch );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -331,6 +331,7 @@
+ extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
+ extern ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags );
+ extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
++extern BOOL virtual_is_host_address( const void *addr );
+ extern void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec );
+ extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
+ extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5470,6 +5470,21 @@
+ 
+ 
+ /***********************************************************************
++ *           virtual_is_host_address
++ */
++BOOL virtual_is_host_address( const void *addr )
++{
++    BOOL ret;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    ret = !find_view( addr, 0 );
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
++
++/***********************************************************************
+  *           virtual_check_buffer_for_read
+  *
+  * Check if a memory buffer can be read, triggering page faults if needed for DIB section access.
+-- 
+2.43.0

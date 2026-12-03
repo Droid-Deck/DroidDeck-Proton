@@ -33,6 +33,7 @@ apply "$root/patches/wine-hotfixes/pending/winebus-preserve-signal-handlers-when
 apply "$root/patches/wine-hotfixes/pending/services-windows-pipe-timeout.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-fixed-allocations-above-host-address-limit.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-keep-libc-in-native-syscall-dispatch-range.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-treat-syscalls-from-host-code-as-native.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   cd "$root/FEX"
   for p in "$root"/patches/fex/*.patch; do
