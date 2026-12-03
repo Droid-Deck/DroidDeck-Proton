@@ -94,7 +94,7 @@ jobs:
       group: media
       keys: ${{ needs.meta.outputs.keys }}
       goals: >-
-        dav1d bzip2 xz ffmpeg libxml2 libxkbcommon libpcap libsoup sbc graphene wayland-protocols pipewire-alsa
+        dav1d bzip2 xz ffmpeg libxml2 libxkbcommon libpcap libsoup sbc graphene pipewire-alsa
         openxr openfst kaldi vosk piper-phonemize piper steam-overlay-wayland
       pack_exclude: '^(obj-[^/]*|src-[^/]*|compile_commands|make[^/]*\.log|bp-[^/]*)(/|$)'
       build_name: ${{ needs.meta.outputs.build_name }}
