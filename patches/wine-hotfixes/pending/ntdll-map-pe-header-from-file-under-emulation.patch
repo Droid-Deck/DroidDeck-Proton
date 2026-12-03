@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Thu, 3 Dec 2026 04:30:00 -0500
+Subject: [PATCH] ntdll: Map PE headers from the file when the host does not
+ execute guest code.
+
+Every PE image, header included, was read into anonymous memory so text
+sections can later become executable on strict W^X arm64 kernels. The
+header never needs host execute permission, and an x86-64 build only runs
+under an emulator that never gives guest pages host execute permission.
+
+Read the header into anonymous memory only on aarch64 hosts. Elsewhere it
+is mapped from the file as upstream Wine does, so /proc/self/maps names the
+image at its base address again. Easy Anti-Cheat's launcher looks the
+process path up there and fails with "Failed to get the process' path"
+when the base address is an anonymous mapping.
+---
+ dlls/ntdll/unix/virtual.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3003,7 +3003,9 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, BOOL *removable,
+ 
+     /* Force the pread fallback path when the caller wants the entire PE image
+      * to come up as anonymous (W^X-safe) memory. */
++#ifdef __aarch64__
+     if (force_anon) *removable = TRUE;
++#endif
+ 
+     map_size &= ~host_page_mask;
+ 
+-- 
+2.47.0
