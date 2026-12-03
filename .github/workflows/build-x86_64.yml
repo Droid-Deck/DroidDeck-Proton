@@ -42,7 +42,7 @@ jobs:
           v=$(tr -d '[:space:]' < banner-proton/VERSION)
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "build_name=DroidDeck-Proton-$v-x86_64" >> "$GITHUB_OUTPUT"
-          echo "display_name=DroidDeck-Proton $v" >> "$GITHUB_OUTPUT"
+          echo "display_name=DroidDeck-Proton $v x86-64" >> "$GITHUB_OUTPUT"
           echo "Building DroidDeck-Proton $v from $GITHUB_SHA"
       - id: k
         run: |
@@ -202,8 +202,8 @@ jobs:
           [ "$(echo "$shell32s" | grep -c .)" -ge 2 ] || { echo "expected shell32.dll for more than one arch"; fail=1; }
           for f in $shell32s; do need "$T/$f" "drive root %s: keeping the root backslash"; done
           cat "$T/version"
-          grep -Eqx "[0-9]+ ${NAME%-x86_64}" "$T/version" || { echo "bad version file"; fail=1; }
-          grep -F "\"${NAME%-x86_64}\"" "$T/compatibilitytool.vdf" || { echo "compatibilitytool.vdf: internal name is not ${NAME%-x86_64}"; fail=1; }
+          grep -Eqx "[0-9]+ $NAME" "$T/version" || { echo "bad version file"; fail=1; }
+          grep -F "\"$NAME\"" "$T/compatibilitytool.vdf" || { echo "compatibilitytool.vdf: internal name is not $NAME"; fail=1; }
           grep -F "\"display_name\" \"${{ needs.meta.outputs.display_name }}\"" "$T/compatibilitytool.vdf" || { echo "compatibilitytool.vdf: wrong display_name"; fail=1; }
           cmp "$T/toolmanifest.vdf" toolmanifest_x86_64.vdf || { echo "toolmanifest.vdf is not toolmanifest_x86_64.vdf"; fail=1; }
           for n in "$NAME.tar.gz" "$(ls new)" "${T#x/}"; do
