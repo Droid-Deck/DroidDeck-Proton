@@ -1,0 +1,219 @@
+name: Build DroidDeck-Proton (x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the tarball as a GitHub release (main only)"
+        type: boolean
+        default: false
+      compare_with:
+        description: "Release tag whose tarball the new one is compared with"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: build-x86_64-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Version and cache keys
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build_name: ${{ steps.v.outputs.build_name }}
+      display_name: ${{ steps.v.outputs.display_name }}
+      keys: ${{ steps.k.outputs.keys }}
+      graphics_hit: ${{ steps.graphics.outputs.cache-hit }}
+      media_hit: ${{ steps.media.outputs.cache-hit }}
+      misc_hit: ${{ steps.misc.outputs.cache-hit }}
+      wine_hit: ${{ steps.wine.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          v=$(tr -d '[:space:]' < banner-proton/VERSION)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "build_name=DroidDeck-Proton-$v-x86_64" >> "$GITHUB_OUTPUT"
+          echo "display_name=DroidDeck-Proton $v" >> "$GITHUB_OUTPUT"
+          echo "Building DroidDeck-Proton $v from $GITHUB_SHA"
+      - id: k
+        run: |
+          extra=$({ grep -E '^ +(goals|goals2|pack_exclude|pack_keep|restore):' .github/workflows/build-x86_64.yml; cat .github/workflows/_group-x86_64.yml; } | sha256sum | cut -c1-8)
+          keys=$(banner-proton/ci.sh keys | sed -E "s/\"grp-([a-z]+)-([0-9a-f]+)\"/\"grp-x86_64-\1-\2-$extra\"/g")
+          echo "keys=$keys" >> "$GITHUB_OUTPUT"
+          echo "$keys" | python3 -m json.tool
+      - id: graphics
+        uses: actions/cache/restore@v4
+        with: { path: /home/runner/grp/graphics.tar.zst, key: "${{ fromJSON(steps.k.outputs.keys).graphics }}", lookup-only: true }
+      - id: media
+        uses: actions/cache/restore@v4
+        with: { path: /home/runner/grp/media.tar.zst, key: "${{ fromJSON(steps.k.outputs.keys).media }}", lookup-only: true }
+      - id: misc
+        uses: actions/cache/restore@v4
+        with: { path: /home/runner/grp/misc.tar.zst, key: "${{ fromJSON(steps.k.outputs.keys).misc }}", lookup-only: true }
+      - id: wine
+        uses: actions/cache/restore@v4
+        with: { path: /home/runner/grp/wine.tar.zst, key: "${{ fromJSON(steps.k.outputs.keys).wine }}", lookup-only: true }
+
+  graphics:
+    needs: meta
+    if: needs.meta.outputs.graphics_hit != 'true'
+    uses: ./.github/workflows/_group-x86_64.yml
+    with:
+      group: graphics
+      keys: ${{ needs.meta.outputs.keys }}
+      goals: glslang dxvk d7vk dxvk-nvapi dxvk-igdext vkd3d-proton dxvk-nvapi-vkreflex-layer pyroveil low_latency_layer vkbasalt hdr-colorspace
+      build_name: ${{ needs.meta.outputs.build_name }}
+      display_name: ${{ needs.meta.outputs.display_name }}
+
+  misc:
+    needs: meta
+    if: needs.meta.outputs.misc_hit != 'true'
+    uses: ./.github/workflows/_group-x86_64.yml
+    with:
+      group: misc
+      keys: ${{ needs.meta.outputs.keys }}
+      goals: "@B@/.wine-mono-dist @B@/dist/files/share/fonts protonfixes @B@/dist/files/bin/xrandr"
+      pack_keep: '^obj-fonts(/|$)'
+      build_name: ${{ needs.meta.outputs.build_name }}
+      display_name: ${{ needs.meta.outputs.display_name }}
+
+  media:
+    needs: meta
+    if: needs.meta.outputs.media_hit != 'true'
+    uses: ./.github/workflows/_group-x86_64.yml
+    with:
+      group: media
+      keys: ${{ needs.meta.outputs.keys }}
+      goals: >-
+        dav1d bzip2 xz ffmpeg libxml2 libxkbcommon libpcap libsoup sbc graphene wayland-protocols pipewire-alsa
+        openxr openfst kaldi vosk piper-phonemize piper steam-overlay-wayland
+      pack_exclude: '^(obj-[^/]*|src-[^/]*|compile_commands|make[^/]*\.log|bp-[^/]*)(/|$)'
+      build_name: ${{ needs.meta.outputs.build_name }}
+      display_name: ${{ needs.meta.outputs.display_name }}
+
+  wine1:
+    needs: [meta, media]
+    if: >-
+      !cancelled() && needs.meta.result == 'success' && needs.meta.outputs.wine_hit != 'true' &&
+      (needs.media.result == 'success' || needs.media.result == 'skipped')
+    uses: ./.github/workflows/_group-x86_64.yml
+    with:
+      group: wine
+      keys: ${{ needs.meta.outputs.keys }}
+      restore: media
+      goals: wine vulkan-headers spirv-headers
+      goals2: vkd3d lsteamclient steamexe vrclient umuexe discord-rpc-bridge
+      ccache_size: 2G
+      timeslice: true
+      stage: 1
+      build_name: ${{ needs.meta.outputs.build_name }}
+      display_name: ${{ needs.meta.outputs.display_name }}
+
+  wine2:
+    needs: [meta, wine1]
+    if: "!cancelled() && needs.wine1.outputs.done == 'false'"
+    uses: ./.github/workflows/_group-x86_64.yml
+    with:
+      group: wine
+      keys: ${{ needs.meta.outputs.keys }}
+      restore: media
+      goals: wine vulkan-headers spirv-headers
+      goals2: vkd3d lsteamclient steamexe vrclient umuexe discord-rpc-bridge
+      ccache_size: 2G
+      timeslice: true
+      stage: 2
+      prev_stage: 1
+      build_name: ${{ needs.meta.outputs.build_name }}
+      display_name: ${{ needs.meta.outputs.display_name }}
+
+  wine3:
+    needs: [meta, wine2]
+    if: "!cancelled() && needs.wine2.outputs.done == 'false'"
+    uses: ./.github/workflows/_group-x86_64.yml
+    with:
+      group: wine
+      keys: ${{ needs.meta.outputs.keys }}
+      restore: media
+      goals: wine vulkan-headers spirv-headers
+      goals2: vkd3d lsteamclient steamexe vrclient umuexe discord-rpc-bridge
+      ccache_size: 2G
+      timeslice: true
+      stage: 3
+      prev_stage: 2
+      build_name: ${{ needs.meta.outputs.build_name }}
+      display_name: ${{ needs.meta.outputs.display_name }}
+
+  assemble:
+    needs: [meta, graphics, misc, media, wine1, wine2, wine3]
+    if: "!cancelled() && !failure() && needs.meta.result == 'success'"
+    uses: ./.github/workflows/_group-x86_64.yml
+    with:
+      group: assemble
+      keys: ${{ needs.meta.outputs.keys }}
+      restore: graphics misc media wine
+      goals: dist
+      build_name: ${{ needs.meta.outputs.build_name }}
+      display_name: ${{ needs.meta.outputs.display_name }}
+
+  verify:
+    name: Verify tarball
+    needs: [meta, assemble]
+    if: "!cancelled() && needs.assemble.result == 'success'"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.meta.outputs.build_name }}
+          path: new
+      - name: Markers
+        run: |
+          NAME="${{ needs.meta.outputs.build_name }}"
+          mkdir x
+          tar -C x -xzf new/$NAME.tar.gz --wildcards '*/version' '*/x86_64-unix/ntdll.so' '*/x86_64-unix/win32u.so' \
+            '*/bin/wineserver' '*/i386-windows/ntdll.dll' '*/x86_64-windows/ntdll.dll' '*-windows/shell32.dll' \
+            '*/compatibilitytool.vdf' '*/toolmanifest.vdf'
+          T="x/${{ needs.meta.outputs.display_name }}"
+          ls x
+          [ "$(ls x | wc -l)" = 1 ] && [ -d "$T" ] || { echo "top folder is not \"${T#x/}\""; exit 1; }
+          fail=0
+          need() { if grep -qaF -- "$2" "$1"; then echo "ok: ${1#$T/} has \"$2\""; else echo "MISSING in $1: $2"; fail=1; fi; }
+          need "$T/files/lib/wine/x86_64-unix/ntdll.so" "Hack native syscalls"
+          need "$T/files/lib/wine/x86_64-unix/ntdll.so" "force_anon: reading %p-%p into anonymous memory"
+          need "$T/files/bin/wineserver" "fsync: up and running"
+          need "$T/files/bin/wineserver" "/dev/ntsync"
+          for f in files/lib/wine/i386-windows/ntdll.dll files/lib/wine/x86_64-windows/ntdll.dll; do
+            [ -f "$T/$f" ] && echo "ok: $f" || { echo "MISSING $f"; fail=1; }
+          done
+          shell32s=$(cd "$T" && find files -name shell32.dll | LC_ALL=C sort)
+          echo "shell32.dll: $(echo $shell32s)"
+          [ "$(echo "$shell32s" | grep -c .)" -ge 2 ] || { echo "expected shell32.dll for more than one arch"; fail=1; }
+          for f in $shell32s; do need "$T/$f" "drive root %s: keeping the root backslash"; done
+          cat "$T/version"
+          grep -Eqx "[0-9]+ ${NAME%-x86_64}" "$T/version" || { echo "bad version file"; fail=1; }
+          grep -F "\"${NAME%-x86_64}\"" "$T/compatibilitytool.vdf" || { echo "compatibilitytool.vdf: internal name is not ${NAME%-x86_64}"; fail=1; }
+          grep -F "\"display_name\" \"${{ needs.meta.outputs.display_name }}\"" "$T/compatibilitytool.vdf" || { echo "compatibilitytool.vdf: wrong display_name"; fail=1; }
+          cmp "$T/toolmanifest.vdf" toolmanifest_x86_64.vdf || { echo "toolmanifest.vdf is not toolmanifest_x86_64.vdf"; fail=1; }
+          for n in "$NAME.tar.gz" "$(ls new)" "${T#x/}"; do
+            case "$n" in *Banner-Proton*) echo "old name in \"$n\""; fail=1 ;; esac
+          done
+          if grep -F Banner-Proton "$T/version" "$T/compatibilitytool.vdf" "$T/toolmanifest.vdf"; then echo "old name in the tool files"; fail=1; fi
+          (cd "$T" && sha256sum files/lib/wine/x86_64-unix/ntdll.so files/bin/wineserver $shell32s)
+          exit $fail
+      - name: Compare with ${{ inputs.compare_with }}
+        if: inputs.compare_with != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NAME="${{ needs.meta.outputs.build_name }}"
+          mkdir old
+          gh release download "${{ inputs.compare_with }}" -R "$GITHUB_REPOSITORY" -p '*.tar.gz' -D old
+          ls -l old new
+          python3 banner-proton/compare-tarballs.py old/*.tar.gz new/$NAME.tar.gz
