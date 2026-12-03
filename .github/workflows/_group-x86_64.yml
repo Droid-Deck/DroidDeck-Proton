@@ -119,6 +119,8 @@ jobs:
         run: |
           banner-proton/prep.sh
           banner-proton/apply-deferred-game-patches.sh
+          perl -0pi -e 's/(\n)    if \(is_arm64ec\(\)\) ntdll_arm64ec_sync_syscall_dispatch\( teb \);\n    else thread_data->syscall_table = KeServiceDescriptorTable;/$1#ifdef __aarch64__\n    if (is_arm64ec()) ntdll_arm64ec_sync_syscall_dispatch( teb );\n    else\n#endif\n    thread_data->syscall_table = KeServiceDescriptorTable;/' wine/dlls/ntdll/unix/thread.c
+          grep -n -B2 -A3 'ntdll_arm64ec_sync_syscall_dispatch( teb )' wine/dlls/ntdll/unix/thread.c
           sed -i 's/^CFLAGS += -ggdb -ffunction-sections/CFLAGS += -ffunction-sections/' Makefile.in
           grep -n '^CFLAGS += -ffunction-sections' Makefile.in
 

@@ -46,8 +46,9 @@ jobs:
           echo "Building DroidDeck-Proton $v from $GITHUB_SHA"
       - id: k
         run: |
-          extra=$({ grep -E '^ +(goals|goals2|pack_exclude|pack_keep|restore):' .github/workflows/build-x86_64.yml; cat .github/workflows/_group-x86_64.yml; } | sha256sum | cut -c1-8)
-          keys=$(banner-proton/ci.sh keys | sed -E "s/\"grp-([a-z]+)-([0-9a-f]+)\"/\"grp-x86_64-\1-\2-$extra\"/g")
+          extra=$(grep -E '^ +(goals|goals2|pack_exclude|pack_keep|restore):' .github/workflows/build-x86_64.yml | sha256sum | cut -c1-8)
+          grp=$(sha256sum .github/workflows/_group-x86_64.yml | cut -c1-8)
+          keys=$(banner-proton/ci.sh keys | sed -E "s/\"grp-([a-z]+)-([0-9a-f]+)\"/\"grp-x86_64-\1-\2-$extra\"/g; s/(\"grp-x86_64-wine-[0-9a-f-]+)\"/\1-$grp\"/")
           echo "keys=$keys" >> "$GITHUB_OUTPUT"
           echo "$keys" | python3 -m json.tool
       - id: graphics
