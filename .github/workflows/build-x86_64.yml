@@ -112,6 +112,7 @@ jobs:
       restore: media
       goals: wine vulkan-headers spirv-headers
       goals2: vkd3d lsteamclient steamexe vrclient umuexe discord-rpc-bridge
+      pack_keep: '^(src-wine|obj-wine-x86_64)/include(/|$)'
       ccache_size: 2G
       timeslice: true
       stage: 1
@@ -128,6 +129,7 @@ jobs:
       restore: media
       goals: wine vulkan-headers spirv-headers
       goals2: vkd3d lsteamclient steamexe vrclient umuexe discord-rpc-bridge
+      pack_keep: '^(src-wine|obj-wine-x86_64)/include(/|$)'
       ccache_size: 2G
       timeslice: true
       stage: 2
@@ -145,6 +147,7 @@ jobs:
       restore: media
       goals: wine vulkan-headers spirv-headers
       goals2: vkd3d lsteamclient steamexe vrclient umuexe discord-rpc-bridge
+      pack_keep: '^(src-wine|obj-wine-x86_64)/include(/|$)'
       ccache_size: 2G
       timeslice: true
       stage: 3
