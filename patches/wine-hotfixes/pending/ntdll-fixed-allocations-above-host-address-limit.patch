@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Wed, 2 Dec 2026 20:28:13 -0500
+Subject: [PATCH] ntdll: Allow fixed allocations above the host address space
+ limit when the host can map them.
+
+Hosts with a small address space, such as Android kernels with 39 bits of
+user address space, make host_addr_space_limit far lower than the 47-bit
+limit x86-64 programs expect. A fixed allocation above it was refused, even
+when an emulator on that host can map the range with a plain MAP_FIXED
+mmap. Easy Anti-Cheat's launcher needs such a fixed page at 0x700100000000.
+
+Try a plain fixed anonymous mapping for a range that lies wholly above the
+host limit and is not used by a view, and size the page protection table
+for the full address space limit.
+---
+ dlls/ntdll/unix/virtual.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 78fd26a..7f1b56b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2555,8 +2555,14 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         if (is_beyond_limit( base, size, address_space_limit )) return STATUS_WORKING_SET_LIMIT_RANGE;
+         if (limit_low && base < (void *)limit_low) return STATUS_CONFLICTING_ADDRESSES;
+         if (limit_high && is_beyond_limit( base, size, (void *)limit_high )) return STATUS_CONFLICTING_ADDRESSES;
+-        if (is_beyond_limit( base, size, host_addr_space_limit )) return STATUS_CONFLICTING_ADDRESSES;
+-        if ((status = map_fixed_area( base, size, unix_prot ))) return status;
++        if (base >= host_addr_space_limit)
++        {
++            if (find_view_range( base, size )) return STATUS_CONFLICTING_ADDRESSES;
++            if (anon_mmap_fixed( base, ROUND_SIZE( 0, size, host_page_mask ), unix_prot, 0 ) == MAP_FAILED)
++                return STATUS_CONFLICTING_ADDRESSES;
++        }
++        else if (is_beyond_limit( base, size, host_addr_space_limit )) return STATUS_CONFLICTING_ADDRESSES;
++        else if ((status = map_fixed_area( base, size, unix_prot ))) return status;
+         if (is_beyond_limit( base, size, working_set_limit )) working_set_limit = address_space_limit;
+         ptr = base;
+     }
+@@ -4000,7 +4006,7 @@ void virtual_init(void)
+ 
+     /* try to find space in a reserved area for the views and pages protection table */
+ #ifdef _WIN64
+-    pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
++    pages_vprot_size = ((size_t)max( host_addr_space_limit, address_space_limit ) >> page_shift >> pages_vprot_shift) + 1;
+     size = 2 * view_block_size + pages_vprot_size * sizeof(*pages_vprot);
+ #else
+     size = 2 * view_block_size + (1U << (32 - page_shift));
+-- 
+2.43.0
+
