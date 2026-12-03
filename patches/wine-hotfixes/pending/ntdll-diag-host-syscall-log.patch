@@ -1,0 +1,87 @@
+From: maxjivi05 <maxjividen@gmail.com>
+Subject: [PATCH] ntdll: Log host-code syscalls when WINE_DD_SYSCALL_DIAG=1.
+
+---
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <stdlib.h>
+@@ -2842,6 +2843,39 @@
+  * Handler for SIGSYS, signals that a non-existent system call was invoked.
+  * On Mac, this is only called on macOS 14 Sonoma and later.
+  */
++static int dd_syscall_diag(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        const char *env = getenv( "WINE_DD_SYSCALL_DIAG" );
++        enabled = env && *env == '1';
++    }
++    return enabled;
++}
++
++static int dd_syscall_diag_emulable( long nr )
++{
++    switch (nr)
++    {
++    case 15: case 56: case 57: case 58: case 59: case 60: case 231: case 322: case 435:
++        return 0;
++    }
++    return 1;
++}
++
++static const char *dd_syscall_diag_path( long nr, ucontext_t *ucontext )
++{
++    switch (nr)
++    {
++    case 2: case 4: case 6: case 21: case 89: case 137:
++        return (const char *)RDI_sig(ucontext);
++    case 257: case 262: case 267: case 269: case 332: case 439:
++        return (const char *)RSI_sig(ucontext);
++    }
++    return NULL;
++}
++
+ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+     extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
+@@ -2858,6 +2892,32 @@
+         RIP_sig(ucontext) -= 2;  /* retry the syscall */
+         return;
+     }
++    if (hack_native_syscalls && dd_syscall_diag() && (RIP_sig(ucontext) >> 32) <= 0x7000 &&
++        virtual_is_host_address( (void *)RIP_sig(ucontext) ) && dd_syscall_diag_emulable( RAX_sig(ucontext) ))
++    {
++        long nr = RAX_sig(ucontext), ret;
++        const char *path = dd_syscall_diag_path( nr, ucontext );
++
++        __asm__ (
++            "movq %%gs:0x30,%%r13\n\t"
++            "movb $0, 0x340(%%r13)\n\t"
++            ::: "r13"
++        );
++        ret = syscall( nr, RDI_sig(ucontext), RSI_sig(ucontext), RDX_sig(ucontext),
++                       R10_sig(ucontext), R8_sig(ucontext), R9_sig(ucontext) );
++        if (ret == -1) ret = -errno;
++        __asm__ (
++            "movq %%gs:0x30,%%r13\n\t"
++            "movb $1, 0x340(%%r13)\n\t"
++            ::: "r13"
++        );
++        ERR_(seh)( "ddsys %ld (%#lx, %#lx, %#lx, %#lx, %#lx, %#lx) %s rip %#lx = %#lx\n", nr,
++                   (long)RDI_sig(ucontext), (long)RSI_sig(ucontext), (long)RDX_sig(ucontext),
++                   (long)R10_sig(ucontext), (long)R8_sig(ucontext), (long)R9_sig(ucontext),
++                   path ? path : "", (long)RIP_sig(ucontext), ret );
++        RAX_sig(ucontext) = ret;
++        return;
++    }
+     if (hack_native_syscalls && ((RIP_sig(ucontext) >> 32) > 0x7000 || virtual_is_host_address( (void *)RIP_sig(ucontext) )))
+     {
+         struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
