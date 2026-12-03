@@ -266,6 +266,10 @@ jobs:
               budget=$(( 350*60 - ($(date +%s) - STAGE_START) ))
             fi
             echo "make budget: $((budget/60)) minutes"
+            if [ "$budget" -le 0 ]; then
+              echo "make budget exhausted before the stage"
+              return 124
+            fi
             local t0=$(date +%s) rc
             set +e
             timeout -s TERM "$budget" ../banner-proton/ci.sh make "$@" \
@@ -356,7 +360,7 @@ jobs:
           while read -r id key size; do
             case "$key" in
               "$GROUP_KEY"|"$keep_ccache") continue ;;
-              grp-$GROUP-*|ccache-x86_64-$GROUP-*)
+              grp-x86_64-$GROUP-*|ccache-x86_64-$GROUP-*)
                 echo "deleting $key ($((size/1048576)) MB)"
                 gh cache delete -R "$GITHUB_REPOSITORY" "$id" || true ;;
             esac

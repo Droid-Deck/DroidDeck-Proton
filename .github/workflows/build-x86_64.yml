@@ -5,10 +5,6 @@ on:
     branches: [feat/x86_64-build]
   workflow_dispatch:
     inputs:
-      publish:
-        description: "Publish the tarball as a GitHub release (main only)"
-        type: boolean
-        default: false
       compare_with:
         description: "Release tag whose tarball the new one is compared with"
         type: string
@@ -46,7 +42,7 @@ jobs:
           echo "Building DroidDeck-Proton $v from $GITHUB_SHA"
       - id: k
         run: |
-          extra=$({ grep -E '^ +(goals|goals2|pack_exclude|pack_keep|restore):' .github/workflows/build-x86_64.yml; cat .github/workflows/_group-x86_64.yml; } | sha256sum | cut -c1-8)
+          extra=$(cat .github/workflows/build-x86_64.yml .github/workflows/_group-x86_64.yml | sha256sum | cut -c1-8)
           keys=$(banner-proton/ci.sh keys | sed -E "s/\"grp-([a-z]+)-([0-9a-f]+)\"/\"grp-x86_64-\1-\2-$extra\"/g")
           echo "keys=$keys" >> "$GITHUB_OUTPUT"
           echo "$keys" | python3 -m json.tool
@@ -216,9 +212,12 @@ jobs:
         if: inputs.compare_with != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          COMPARE_WITH: ${{ inputs.compare_with }}
         run: |
           NAME="${{ needs.meta.outputs.build_name }}"
           mkdir old
-          gh release download "${{ inputs.compare_with }}" -R "$GITHUB_REPOSITORY" -p '*.tar.gz' -D old
+          gh release download "$COMPARE_WITH" -R "$GITHUB_REPOSITORY" -p '*-x86_64.tar.gz' -D old
+          set -- old/*-x86_64.tar.gz
+          [ $# -eq 1 ] && [ -f "$1" ] || { echo "expected one x86_64 tarball in $COMPARE_WITH, found: $*"; exit 1; }
           ls -l old new
-          python3 banner-proton/compare-tarballs.py old/*.tar.gz new/$NAME.tar.gz
+          python3 banner-proton/compare-tarballs.py "$1" new/$NAME.tar.gz
