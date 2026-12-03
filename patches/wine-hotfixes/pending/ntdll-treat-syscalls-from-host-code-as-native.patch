@@ -76,7 +76,7 @@ index 6ae99f4..9df52f6 100644
 -        return;
 +        if (!native || start < 0x700100000000)
 +        {
-+            uintptr_t lo = min( start, pc & ~(uintptr_t)0xfff ), hi = end;
++            ULONG_PTR lo = min( start, pc & ~(uintptr_t)0xfff ), hi = end;
 +
 +            if (virtual_native_syscall_range( (void *)pc, &lo, &hi )) native = TRUE;
 +            else if (native) lo = start;
@@ -112,7 +112,7 @@ index 0b83190..5684d48 100644
  extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
  extern ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags );
  extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
-+extern BOOL virtual_native_syscall_range( const void *addr, uintptr_t *start, uintptr_t *end );
++extern BOOL virtual_native_syscall_range( const void *addr, ULONG_PTR *start, ULONG_PTR *end );
  extern void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec );
  extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
  extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
@@ -127,10 +127,10 @@ index 1c61bde..68f6bc4 100644
 +/***********************************************************************
 + *           virtual_native_syscall_range
 + */
-+BOOL virtual_native_syscall_range( const void *addr, uintptr_t *start, uintptr_t *end )
++BOOL virtual_native_syscall_range( const void *addr, ULONG_PTR *start, ULONG_PTR *end )
 +{
 +    struct file_view *view;
-+    uintptr_t pc = (uintptr_t)addr, lo = *start, hi = *end;
++    ULONG_PTR pc = (ULONG_PTR)addr, lo = *start, hi = *end;
 +    BOOL ret;
 +    sigset_t sigset;
 +
@@ -139,7 +139,7 @@ index 1c61bde..68f6bc4 100644
 +    {
 +        WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
 +        {
-+            uintptr_t base = (uintptr_t)view->base, limit = base + view->size;
++            ULONG_PTR base = (ULONG_PTR)view->base, limit = base + view->size;
 +
 +            if (limit <= lo) continue;
 +            if (base >= hi) break;
