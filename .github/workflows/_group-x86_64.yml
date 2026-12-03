@@ -64,6 +64,7 @@ env:
   CCACHE_DIR: /home/runner/.ccache
   CCACHE_COMPRESS: "1"
   STAGE_MINUTES: 330
+  WITHOUT_NVIDIA_LIBS: "1"
 
 jobs:
   build:
