@@ -1,0 +1,154 @@
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 73c1ef720..31c8105f9 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1428,6 +1428,27 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+   // A read that wrote nothing - a zero-length, NULL-buffer poll of a pipe or socket - must not reach
+   // InvalidateAlignedInterval, where a NULL address means the whole process: games poll like that every frame. And a
+   // read into memory that cannot hold code has nothing to invalidate, so it need not stop every other thread for it.
++  auto& InPendingImageRead = GetFrontendThreadData(ThreadState)->InLockedRWXRead;
++  if (!After) {
++    MEMORY_BASIC_INFORMATION Info;
++    if (Address && Size && InvalidationTracker->IntersectsExecutable(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size)) &&
++        !NtQueryVirtualMemory(NtCurrentProcess(), Address, MemoryBasicInformation, &Info, sizeof(Info), nullptr) && Info.Type == MEM_IMAGE) {
++      std::scoped_lock Lock(ThreadCreationMutex);
++      std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++      InvalidationTracker->BeginPendingWrite(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), GetCurrentThreadId());
++      InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++      InPendingImageRead = true;
++    }
++    return;
++  }
++
++  if (InPendingImageRead) {
++    InPendingImageRead = false;
++    std::scoped_lock Lock(ThreadCreationMutex);
++    InvalidationTracker->EndPendingWrite(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), GetCurrentThreadId());
++    return;
++  }
++
+   if (After && Status == STATUS_SUCCESS) {
+     if (!Address || !Size) {
+       FEXCore::Diag::Note(FEXCore::Diag::ReadNull);
+@@ -1551,6 +1572,7 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+     }
+ 
+     Threads.erase(it);
++    InvalidationTracker->EndPendingWrites(ThreadTID);
+     if (StatAllocHandler) {
+       StatAllocHandler->DeallocateSlot(CPUArea.ThreadState()->ThreadStats);
+     }
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 2b5c1ff65..9c9b81fa8 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -263,6 +263,45 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+ 
++void InvalidationTracker::BeginPendingWrite(uint64_t Address, uint64_t Size, uint64_t Owner) {
++  std::unique_lock Lock(IntervalsLock);
++  const auto Base = Address & FEXCore::Utils::FEX_PAGE_MASK;
++  const auto End = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  PendingWrites.push_back({Base, End, Owner});
++}
++
++void InvalidationTracker::EndPendingWrite(uint64_t Address, uint64_t Size, uint64_t Owner) {
++  {
++    std::unique_lock Lock(IntervalsLock);
++    const auto Base = Address & FEXCore::Utils::FEX_PAGE_MASK;
++    const auto End = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++    auto It = std::find_if(PendingWrites.begin(), PendingWrites.end(),
++                           [&](const auto& Write) { return Write.Base == Base && Write.End == End && Write.Owner == Owner; });
++    if (It != PendingWrites.end()) {
++      PendingWrites.erase(It);
++    }
++  }
++  InvalidateAlignedInterval(Address, Size, false);
++}
++
++void InvalidationTracker::EndPendingWrites(uint64_t Owner) {
++  fextl::vector<PendingWrite> Ended;
++  {
++    std::unique_lock Lock(IntervalsLock);
++    for (auto It = PendingWrites.begin(); It != PendingWrites.end();) {
++      if (It->Owner == Owner) {
++        Ended.push_back(*It);
++        It = PendingWrites.erase(It);
++      } else {
++        ++It;
++      }
++    }
++  }
++  for (const auto& Write : Ended) {
++    InvalidateAlignedInterval(Write.Base, Write.End - Write.Base, false);
++  }
++}
++
+ // Clamps an interval-list answer to the OS region containing Address. The interval lists describe what was
+ // mapped or protected as executable at notification time, at region granularity; they say nothing about whether
+ // a page can be read right now. A decrypt-on-demand protector keeps the pages it has not yet decrypted at
+@@ -492,7 +531,27 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+         }
+         HitRWXInterval = true;
+       }
+-      ProtectByDEPState(Address, std::min(End, Address + Query.Size), ForWriteLocked);
++      const auto ChunkEnd = std::min(End, Address + Query.Size);
++      for (auto Cur = Address; Cur < ChunkEnd;) {
++        auto Next = ChunkEnd;
++        bool Pending = false;
++        if (!ForWriteLocked) {
++          for (const auto& Write : PendingWrites) {
++            if (Write.Base <= Cur && Cur < Write.End) {
++              Pending = true;
++              Next = std::min(ChunkEnd, Write.End);
++              break;
++            }
++            if (Write.Base > Cur && Write.Base < Next) {
++              Next = Write.Base;
++            }
++          }
++        }
++        if (!Pending) {
++          ProtectByDEPState(Cur, Next, ForWriteLocked);
++        }
++        Cur = Next;
++      }
+     } else if (!Query.Size) {
+       // No more regions past `Address` in the interval list
+       break;
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index a67e188ef..13248cdac 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <FEXCore/Utils/IntervalList.h>
++#include <FEXCore/fextl/vector.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <mutex>
+ #include <shared_mutex>
+@@ -40,6 +41,9 @@ public:
+   // Unprotects any RWX intervals in the input interval and invalidates code
+   // NOTE: CodeInvalidationMutex must be locked when calling this, and if true is returned, kept locked until the write ends.
+   bool BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size);
++  void BeginPendingWrite(uint64_t Address, uint64_t Size, uint64_t Owner);
++  void EndPendingWrite(uint64_t Address, uint64_t Size, uint64_t Owner);
++  void EndPendingWrites(uint64_t Owner);
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
+@@ -68,6 +72,12 @@ private:
+   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
+   bool DEPDisabled {false};                             // Protected by IntervalsLock
+   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
++  struct PendingWrite {
++    uint64_t Base;
++    uint64_t End;
++    uint64_t Owner;
++  };
++  fextl::vector<PendingWrite> PendingWrites;
+ 
+   bool MonoBackpatcherDetectionPending {false};
+   uint64_t MonoBase {0};
