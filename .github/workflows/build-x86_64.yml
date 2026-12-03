@@ -1,6 +1,8 @@
 name: Build DroidDeck-Proton (x86_64)
 
 on:
+  push:
+    branches: [feat/x86_64-build]
   workflow_dispatch:
     inputs:
       publish:
