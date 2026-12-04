@@ -294,7 +294,9 @@ jobs:
           has dlls/winedmo/unix_transform.c "t->draining = false;" 2
           has dlls/ntdll/unix/virtual.c "if (base >= host_addr_space_limit)"
           has dlls/ntdll/unix/virtual.c "max( host_addr_space_limit, address_space_limit )"
-          has dlls/ntdll/unix/signal_x86_64.c "end = max( 0x7fffffff0000, libc_end );"
+          has dlls/ntdll/unix/signal_x86_64.c "max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000"
+          has dlls/ntdll/unix/signal_x86_64.c "!virtual_is_view_address( (char *)RIP_sig(ucontext) - 2 )"
+          has dlls/ntdll/unix/virtual.c "BOOL virtual_is_view_address( const void *addr )"
           exit $fail
 
   verify:
