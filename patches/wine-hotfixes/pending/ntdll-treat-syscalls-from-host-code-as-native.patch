@@ -11,25 +11,28 @@ with a smaller address space they sit lower, so a host library loaded at
 run time, such as the module Easy Anti-Cheat loads from a memfd, traps and
 its Linux syscalls are dispatched as NT syscalls.
 
-Also treat a trapped syscall as native when its instruction is in no Wine
-view. When the re-armed range does not hold the instruction, the syscall
-runs in the handler and the selector goes back to block, as it was when
-the syscall trapped. Leaving it at allow let the next NT syscall of a
-thread sharing that selector, such as the PE thread whose host thread
-made the call, run as a Linux syscall. The syscall runs with the caller's
-signal mask, so a blocking call can still be suspended. rt_sigprocmask is
-applied to the saved mask that sigreturn restores. Syscalls that need the
-caller's frame or stack, such as sigaltstack, are retried from it with the
-selector at allow. No range is derived from the trapping address, so no
-armed range covers a Wine view. On 47-bit hosts the range is unchanged.
+Also treat a trapped syscall as native when its instruction is in no
+Wine view. The trapped syscall runs in the handler and the selector goes
+back to block, as it was when the syscall trapped. Leaving it at allow
+let the next NT syscall of a thread sharing that selector, such as the
+PE thread whose host thread made the call, run as a Linux syscall. The
+syscall runs with the caller's signal mask, so a blocking call can still
+be suspended. rt_sigprocmask is applied to the saved mask that sigreturn
+restores. rt_sigreturn continues at the libc restorer, which is always
+allowed, so a foreign signal handler that interrupted PE code returns to
+it with the selector at block. The other syscalls that need the caller's
+frame or stack, such as clone and sigaltstack, are retried from it with
+the selector at allow. No range is derived from the trapping address, so
+no armed range covers a Wine view. On 47-bit hosts the range is
+unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c | 69 ++++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/signal_x86_64.c | 96 ++++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |  1 +
- dlls/ntdll/unix/virtual.c       | 15 +++++++
- 3 files changed, 83 insertions(+), 2 deletions(-)
+ dlls/ntdll/unix/virtual.c       | 15 ++++++
+ 3 files changed, 110 insertions(+), 2 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..86f0e39 100644
+index 36be4ee..753ad61 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -40,7 +43,7 @@ index 36be4ee..86f0e39 100644
  #include <pthread.h>
  #include <signal.h>
  #include <stdlib.h>
-@@ -2834,6 +2835,48 @@ static BOOL use_eos_syscall_hack;
+@@ -2834,6 +2835,69 @@ static BOOL use_eos_syscall_hack;
  static BOOL use_nascar25_hack;
  #ifdef __linux__
  static uintptr_t libc_addr, libc_size;
@@ -86,10 +89,31 @@ index 36be4ee..86f0e39 100644
 +    if (oldset) *oldset = old;
 +    return 0;
 +}
++
++#ifndef SA_RESTORER
++#define SA_RESTORER 0x04000000
++#endif
++
++static ULONG_PTR native_sigreturn_addr(void)
++{
++    static ULONG_PTR addr;
++    struct
++    {
++        void *handler;
++        unsigned long flags;
++        void *restorer;
++        unsigned long mask;
++    } act;
++
++    if (!addr && !syscall( __NR_rt_sigaction, SIGSYS, NULL, &act, sizeof(act.mask) ) &&
++        (act.flags & SA_RESTORER) && (ULONG_PTR)act.restorer - libc_addr < libc_size)
++        addr = (ULONG_PTR)act.restorer;
++    return addr;
++}
  #endif
  
  /**********************************************************************
-@@ -2858,14 +2901,36 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,14 +2922,42 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
@@ -104,7 +128,13 @@ index 36be4ee..86f0e39 100644
 +        if (libc_addr >= 0x700100000000 && (RIP_sig(ucontext) >> 32) > 0x7000)
              prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000,
                     max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000, &thread_data->syscall_dispatch );
-+        else if (RAX_sig(ucontext) == __NR_rt_sigprocmask)
++        if (RAX_sig(ucontext) == __NR_rt_sigreturn && native_sigreturn_addr())
++        {
++            RIP_sig(ucontext) = native_sigreturn_addr();
++            thread_data->syscall_dispatch = 1;
++            return;
++        }
++        if (RAX_sig(ucontext) == __NR_rt_sigprocmask)
 +        {
 +            RAX_sig(ucontext) = emulate_native_sigprocmask( ucontext );
 +            thread_data->syscall_dispatch = 1;
