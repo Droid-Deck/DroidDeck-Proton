@@ -12,22 +12,58 @@ run time, such as the module Easy Anti-Cheat loads from a memfd, traps and
 its Linux syscalls are dispatched as NT syscalls.
 
 Also treat a trapped syscall as native when its instruction is in no Wine
-view. It takes the same path: the range is re-armed only when it holds
-libc, and the syscall is retried from the caller's frame with the
-selector at allow. No range is derived from the trapping address, so no
-armed range covers a Wine view, now or after later mappings. On 47-bit
-hosts the range is unchanged.
+view. When the re-armed range does not hold the instruction, the syscall
+runs in the handler and the selector goes back to block, as it was when
+the syscall trapped. Leaving it at allow let the next NT syscall of a
+thread sharing that selector, such as the PE thread whose host thread
+made the call, run as a Linux syscall. Syscalls that need the caller's
+frame are retried from it with the selector at allow. No range is derived
+from the trapping address, so no armed range covers a Wine view. On
+47-bit hosts the range is unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c |  3 ++-
+ dlls/ntdll/unix/signal_x86_64.c | 35 +++++++++++++++++++++++++++++++++--
  dlls/ntdll/unix/unix_private.h  |  1 +
  dlls/ntdll/unix/virtual.c       | 15 +++++++++++++++
- 3 files changed, 18 insertions(+), 1 deletion(-)
+ 3 files changed, 49 insertions(+), 2 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 1670250..50b7ada 100644
+index 36be4ee..c7173ea 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
-@@ -2858,7 +2858,8 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <stdlib.h>
+@@ -2834,6 +2835,24 @@ static BOOL use_eos_syscall_hack;
+ static BOOL use_nascar25_hack;
+ #ifdef __linux__
+ static uintptr_t libc_addr, libc_size;
++
++static BOOL native_syscall_needs_frame( ULONG_PTR nr )
++{
++    switch (nr)
++    {
++    case __NR_rt_sigreturn:
++    case __NR_clone:
++#ifdef __NR_clone3
++    case __NR_clone3:
++#endif
++    case __NR_fork:
++    case __NR_vfork:
++    case __NR_execve:
++    case __NR_execveat:
++        return TRUE;
++    }
++    return FALSE;
++}
+ #endif
+ 
+ /**********************************************************************
+@@ -2858,14 +2877,26 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
@@ -37,8 +73,27 @@ index 1670250..50b7ada 100644
      {
          struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
  
+         TRACE_(seh)( "handling native syscall.\n" );
+-        if (libc_addr >= 0x700100000000)
++        if (libc_addr >= 0x700100000000 && (RIP_sig(ucontext) >> 32) > 0x7000)
+             prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000,
+                    max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000, &thread_data->syscall_dispatch );
++        else if (!native_syscall_needs_frame( RAX_sig(ucontext) ))
++        {
++            int err = errno;
++            long ret = syscall( RAX_sig(ucontext), RDI_sig(ucontext), RSI_sig(ucontext), RDX_sig(ucontext),
++                                R10_sig(ucontext), R8_sig(ucontext), R9_sig(ucontext) );
++
++            RAX_sig(ucontext) = ret == -1 ? -errno : ret;
++            errno = err;
++            thread_data->syscall_dispatch = 1;
++            return;
++        }
+         RIP_sig(ucontext) -= 2;
+         return;
+     }
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
-index 0b83190..bc206c2 100644
+index 19374cb..f0405af 100644
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
 @@ -331,6 +331,7 @@ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
@@ -50,10 +105,10 @@ index 0b83190..bc206c2 100644
  extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
  extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 1c61bde..c074baf 100644
+index 78fd26a..9196ce6 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -5469,6 +5469,21 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
+@@ -5213,6 +5213,21 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
  }
  
  
@@ -77,3 +132,4 @@ index 1c61bde..c074baf 100644
   *
 -- 
 2.43.0
+
