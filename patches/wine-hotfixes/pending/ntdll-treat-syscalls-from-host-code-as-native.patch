@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: maxjivi05 <maxjividen@gmail.com>
 Date: Thu, 3 Dec 2026 01:00:00 -0500
-Subject: [PATCH] ntdll: Treat syscalls from host code outside Wine views as native.
+Subject: [PATCH] ntdll: Treat syscalls from host code outside Wine views as
+ native.
 
 With native syscall hacks on, a syscall trapped from above 0x700000000000
 re-arms syscall user dispatch so host code there keeps making Linux
@@ -10,149 +11,62 @@ with a smaller address space they sit lower, so a host library loaded at
 run time, such as the module Easy Anti-Cheat loads from a memfd, traps and
 its Linux syscalls are dispatched as NT syscalls.
 
-Treat a trapped syscall as native when its instruction is in no Wine view.
-When the re-armed range has to grow below 0x700100000000, it is trimmed so
-it never covers a Wine view while still holding libc and the trapping
-instruction. When no such range exists, the syscall is made from the
-handler, except for syscalls that need the caller's frame, which keep the
-widened range. On 47-bit hosts the range is unchanged.
+Also treat a trapped syscall as native when its instruction is in no Wine
+view. It takes the same path: the range is re-armed only when it holds
+libc, and the syscall is retried from the caller's frame with the
+selector at allow. No range is derived from the trapping address, so no
+armed range covers a Wine view, now or after later mappings. On 47-bit
+hosts the range is unchanged.
 ---
-  dlls/ntdll/unix/signal_x86_64.c | 54 ++++++++++++++++++++++++++++++++++++-----
-  dlls/ntdll/unix/unix_private.h  |  1 +
-  dlls/ntdll/unix/virtual.c       | 34 ++++++++++++++++++++++++++
-  3 files changed, 83 insertions(+), 6 deletions(-)
+ dlls/ntdll/unix/signal_x86_64.c |  3 ++-
+ dlls/ntdll/unix/unix_private.h  |  1 +
+ dlls/ntdll/unix/virtual.c       | 15 +++++++++++++++
+ 3 files changed, 18 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 6ae99f4..9df52f6 100644
+index 1670250..50b7ada 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
-@@ -26,6 +26,7 @@
- 
- #include "config.h"
- 
-+#include <errno.h>
- #include <assert.h>
- #include <pthread.h>
- #include <signal.h>
-@@ -2834,6 +2835,22 @@ static BOOL use_eos_syscall_hack;
- static BOOL use_nascar25_hack;
- #ifdef __linux__
- static uintptr_t libc_addr, libc_size;
-+
-+static BOOL native_syscall_needs_frame( ULONG_PTR nr )
-+{
-+    switch (nr)
-+    {
-+    case __NR_rt_sigreturn:
-+    case __NR_clone:
-+#ifdef __NR_clone3
-+    case __NR_clone3:
-+#endif
-+    case __NR_fork:
-+    case __NR_vfork:
-+        return TRUE;
-+    }
-+    return FALSE;
-+}
- #endif
- 
- /**********************************************************************
-@@ -2858,15 +2875,40 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,7 +2858,8 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
 -    if (hack_native_syscalls && (RIP_sig(ucontext) >> 32) > 0x7000)
-+    if (hack_native_syscalls)
++    if (hack_native_syscalls && ((RIP_sig(ucontext) >> 32) > 0x7000 ||
++                                 !virtual_is_view_address( (char *)RIP_sig(ucontext) - 2 )))
      {
          struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
--        uintptr_t start = min( 0x700100000000, libc_addr ), end = max( 0x7fffffff0000, libc_addr + libc_size );
-+        uintptr_t pc = RIP_sig(ucontext) - 2, libc_end = libc_addr + libc_size;
-+        uintptr_t start = min( 0x700100000000, libc_addr ), end = max( 0x7fffffff0000, libc_end );
-+        BOOL native = (RIP_sig(ucontext) >> 32) > 0x7000;
  
--        TRACE_(seh)( "handling native syscall.\n" );
--        prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, start, end - start, &thread_data->syscall_dispatch );
--        RIP_sig(ucontext) -= 2;
--        return;
-+        if (!native || start < 0x700100000000)
-+        {
-+            ULONG_PTR lo = min( start, pc & ~(uintptr_t)0xfff ), hi = end;
-+
-+            if (virtual_native_syscall_range( (void *)pc, &lo, &hi )) native = TRUE;
-+            else if (native) lo = start;
-+            if (native && lo <= min( libc_addr, pc ) && hi >= max( libc_end, pc + 2 ))
-+            {
-+                start = lo;
-+                end = hi;
-+            }
-+            else if (native && !native_syscall_needs_frame( RAX_sig(ucontext) ))
-+            {
-+                long ret = syscall( RAX_sig(ucontext), RDI_sig(ucontext), RSI_sig(ucontext), RDX_sig(ucontext),
-+                                    R10_sig(ucontext), R8_sig(ucontext), R9_sig(ucontext) );
-+                RAX_sig(ucontext) = ret == -1 ? -errno : ret;
-+                return;
-+            }
-+            else start = min( start, pc & ~(uintptr_t)0xfff );
-+        }
-+        if (native)
-+        {
-+            TRACE_(seh)( "handling native syscall.\n" );
-+            prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, start, end - start, &thread_data->syscall_dispatch );
-+            RIP_sig(ucontext) -= 2;
-+            return;
-+        }
-     }
- 
-     /* HACK: The EOS version of easy anti cheat executes linux syscalls in a high address
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
-index 0b83190..5684d48 100644
+index 0b83190..bc206c2 100644
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
 @@ -331,6 +331,7 @@ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
  extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
  extern ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags );
  extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
-+extern BOOL virtual_native_syscall_range( const void *addr, ULONG_PTR *start, ULONG_PTR *end );
++extern BOOL virtual_is_view_address( const void *addr );
  extern void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec );
  extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
  extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 1c61bde..68f6bc4 100644
+index 1c61bde..c074baf 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -5469,6 +5469,40 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
+@@ -5469,6 +5469,21 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
  }
  
  
 +/***********************************************************************
-+ *           virtual_native_syscall_range
++ *           virtual_is_view_address
 + */
-+BOOL virtual_native_syscall_range( const void *addr, ULONG_PTR *start, ULONG_PTR *end )
++BOOL virtual_is_view_address( const void *addr )
 +{
-+    struct file_view *view;
-+    ULONG_PTR pc = (ULONG_PTR)addr, lo = *start, hi = *end;
 +    BOOL ret;
 +    sigset_t sigset;
 +
 +    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-+    if ((ret = !find_view( addr, 0 )))
-+    {
-+        WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
-+        {
-+            ULONG_PTR base = (ULONG_PTR)view->base, limit = base + view->size;
-+
-+            if (limit <= lo) continue;
-+            if (base >= hi) break;
-+            if (limit <= pc) lo = limit;
-+            else
-+            {
-+                hi = base;
-+                break;
-+            }
-+        }
-+        *start = lo;
-+        *end = hi;
-+    }
++    ret = find_view( addr, 0 ) != NULL;
 +    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 +    return ret;
 +}
