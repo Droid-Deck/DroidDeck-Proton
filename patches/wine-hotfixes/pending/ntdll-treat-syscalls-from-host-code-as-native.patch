@@ -21,29 +21,32 @@ be suspended; setting that mask is retried when a tracer cancels it.
 rt_sigprocmask is applied to the saved mask that sigreturn restores,
 without SIGSYS, since a blocked SIGSYS from the next trapped syscall
 would kill the process, and sigaltstack runs on the caller's stack and
-is copied to the saved stack that sigreturn restores. Caller pointers in
-both are accessed through process_vm_readv and process_vm_writev, so a
-bad pointer returns EFAULT as it does natively. rt_sigreturn continues
-at the libc restorer, which is always allowed, so a foreign signal
-handler that interrupted PE code returns to it with the selector at
-block. fork, execve and a clone without CLONE_VM or a new stack also run
-in the handler: the child gets its own copy of the frame and returns
-with the selector at block, and an exec that fails returns to the caller
-with it at block. vfork runs as a clone with CLONE_VFORK but without
+is copied to the saved stack that sigreturn restores, even when the old
+stack cannot be written back. When the caller's stack disarmed itself
+for the handler, sigaltstack is answered from the saved stack. Caller
+pointers in both are accessed through process_vm_readv and
+process_vm_writev, so a bad pointer returns EFAULT as it does natively.
+rt_sigreturn continues at the libc restorer, which is always allowed, so
+a foreign signal handler that interrupted PE code returns to it with the
+selector at block. fork, execve and a clone or clone3 without CLONE_VM
+or a new stack, and a clone3 whose arguments cannot be read, also run in
+the handler: the child gets its own copy of the frame and returns with
+the selector at block, and an exec that fails returns to the caller with
+it at block. vfork runs as a clone with CLONE_VFORK but without
 CLONE_VM, so the caller still waits for the child's exec or exit while
-the child cannot overwrite the handler frame. Only a clone that shares
-memory or switches stack and clone3 are retried from the caller's frame
+the child cannot overwrite the handler frame. Only a clone or clone3
+that shares memory or switches stack is retried from the caller's frame
 with the selector at allow. No range is derived from the trapping
 address, so no armed range covers a Wine view. On 47-bit hosts the range
 is unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c | 136 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/signal_x86_64.c | 162 +++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |   1 +
- dlls/ntdll/unix/virtual.c       |  15 ++++
- 3 files changed, 150 insertions(+), 2 deletions(-)
+ dlls/ntdll/unix/virtual.c       |  15 +++
+ 3 files changed, 176 insertions(+), 2 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..57e4032 100644
+index 36be4ee..3d9c842 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -63,25 +66,10 @@ index 36be4ee..57e4032 100644
  static inline int arch_prctl( int func, void *ptr ) { return syscall( __NR_arch_prctl, func, ptr ); }
  
  extern int alloc_fs_sel( int sel, void *base );
-@@ -2834,6 +2837,99 @@ static BOOL use_eos_syscall_hack;
+@@ -2834,6 +2837,125 @@ static BOOL use_eos_syscall_hack;
  static BOOL use_nascar25_hack;
  #ifdef __linux__
  static uintptr_t libc_addr, libc_size;
-+
-+static BOOL native_syscall_needs_frame( const ucontext_t *ucontext )
-+{
-+    switch (RAX_sig(ucontext))
-+    {
-+    case __NR_clone:
-+        return (RDI_sig(ucontext) & CLONE_VM) || RSI_sig(ucontext);
-+    case __NR_rt_sigreturn:
-+#ifdef __NR_clone3
-+    case __NR_clone3:
-+#endif
-+        return TRUE;
-+    }
-+    return FALSE;
-+}
 +
 +static BOOL native_copy( void *dst, const void *src, size_t size, BOOL to_caller )
 +{
@@ -97,6 +85,28 @@ index 36be4ee..57e4032 100644
 +    if (ret != -1 || (errno != ENOSYS && errno != EPERM)) return FALSE;
 +    memcpy( dst, src, size );
 +    return TRUE;
++}
++
++static BOOL native_syscall_needs_frame( const ucontext_t *ucontext )
++{
++    switch (RAX_sig(ucontext))
++    {
++    case __NR_clone:
++        return (RDI_sig(ucontext) & CLONE_VM) || RSI_sig(ucontext);
++#ifdef __NR_clone3
++    case __NR_clone3:
++    {
++        ULONG64 args[7];
++
++        if (RSI_sig(ucontext) < sizeof(args) || !native_copy( args, (const void *)RDI_sig(ucontext), sizeof(args), FALSE ))
++            return FALSE;
++        return (args[0] & CLONE_VM) || args[5];
++    }
++#endif
++    case __NR_rt_sigreturn:
++        return TRUE;
++    }
++    return FALSE;
 +}
 +
 +static long emulate_native_sigprocmask( ucontext_t *ucontext )
@@ -123,19 +133,38 @@ index 36be4ee..57e4032 100644
 +    return 0;
 +}
 +
++#ifndef SS_AUTODISARM
++#define SS_AUTODISARM (1u << 31)
++#endif
++
 +static long emulate_native_sigaltstack( ucontext_t *ucontext )
 +{
 +    ULONG_PTR sp = (RSP_sig(ucontext) - 256) & ~15;
++    const void *set = (const void *)RDI_sig(ucontext);
++    void *oldset = (void *)RSI_sig(ucontext);
++    stack_t old = ucontext->uc_stack, live, new;
 +    long ret;
 +
++    if ((old.ss_flags & SS_AUTODISARM) && !syscall( __NR_sigaltstack, NULL, &live ) && (live.ss_flags & SS_DISABLE))
++    {
++        if (set)
++        {
++            if (!native_copy( &new, set, sizeof(new), FALSE )) return -EFAULT;
++            if (syscall( __NR_sigaltstack, &new, NULL )) return -errno;
++            if (!syscall( __NR_sigaltstack, NULL, &ucontext->uc_stack )) ucontext->uc_stack.ss_flags &= ~SS_ONSTACK;
++            syscall( __NR_sigaltstack, &live, NULL );
++        }
++        if (oldset && !native_copy( oldset, &old, sizeof(old), TRUE )) return -EFAULT;
++        return 0;
++    }
 +    __asm__ __volatile__( "movq %%rsp, %%r12\n\t"
 +                          "movq %4, %%rsp\n\t"
 +                          "syscall\n\t"
 +                          "movq %%r12, %%rsp"
 +                          : "=a" (ret)
-+                          : "0" ((long)__NR_sigaltstack), "D" (RDI_sig(ucontext)), "S" (RSI_sig(ucontext)), "r" (sp)
++                          : "0" ((long)__NR_sigaltstack), "D" (set), "S" (oldset), "r" (sp)
 +                          : "rcx", "r11", "r12", "memory" );
-+    if (!ret && RDI_sig(ucontext) && !syscall( __NR_sigaltstack, NULL, &ucontext->uc_stack ))
++    if (set && !syscall( __NR_sigaltstack, NULL, &ucontext->uc_stack ))
 +        ucontext->uc_stack.ss_flags &= ~SS_ONSTACK;
 +    return ret;
 +}
@@ -163,7 +192,7 @@ index 36be4ee..57e4032 100644
  #endif
  
  /**********************************************************************
-@@ -2858,14 +2954,50 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,14 +2980,50 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
