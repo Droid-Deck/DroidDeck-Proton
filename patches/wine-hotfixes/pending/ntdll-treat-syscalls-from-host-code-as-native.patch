@@ -37,18 +37,20 @@ with the selector at block, and an exec that fails returns to the caller
 with it at block. vfork runs as a clone with CLONE_VFORK but without
 CLONE_VM, so the caller still waits for the child's exec or exit while
 the child cannot overwrite the handler frame. Only a clone or clone3
-that shares memory or switches stack is retried from the caller's frame
-with the selector at allow. No range is derived from the trapping
-address, so no armed range covers a Wine view. On 47-bit hosts the range
-is unchanged.
+that shares memory or switches stack is run outside the handler, from a
+stub that makes the call on the caller's registers and stack: the caller
+then gets the selector back at block whether the call succeeded or
+failed, and a child on a new stack continues at the caller's return
+address. No range is derived from the trapping address, so no armed
+range covers a Wine view. On 47-bit hosts the range is unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c | 180 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/signal_x86_64.c | 232 +++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |   1 +
  dlls/ntdll/unix/virtual.c       |  15 +++
- 3 files changed, 194 insertions(+), 2 deletions(-)
+ 3 files changed, 245 insertions(+), 3 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..93d0998 100644
+index 36be4ee..ce9146e 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -68,7 +70,7 @@ index 36be4ee..93d0998 100644
  static inline int arch_prctl( int func, void *ptr ) { return syscall( __NR_arch_prctl, func, ptr ); }
  
  extern int alloc_fs_sel( int sel, void *base );
-@@ -2834,6 +2837,137 @@ static BOOL use_eos_syscall_hack;
+@@ -2834,6 +2837,187 @@ static BOOL use_eos_syscall_hack;
  static BOOL use_nascar25_hack;
  #ifdef __linux__
  static uintptr_t libc_addr, libc_size;
@@ -121,6 +123,56 @@ index 36be4ee..93d0998 100644
 +        return TRUE;
 +    }
 +    return FALSE;
++}
++
++extern void native_clone_same_stack(void);
++__ASM_GLOBAL_FUNC( native_clone_same_stack,
++                   "syscall\n\t"
++                   "movq %rax,%rcx\n\t"
++                   "jrcxz 1f\n\t"
++                   "movq %gs:0x30,%rcx\n\t"
++                   "movb $1,0x340(%rcx)\n"
++                   "1:\tmovq (%rsp),%rcx\n\t"
++                   "leaq 136(%rsp),%rsp\n\t"
++                   "jmpq *%rcx" )
++
++extern void native_clone_new_stack(void);
++__ASM_GLOBAL_FUNC( native_clone_new_stack,
++                   "syscall\n\t"
++                   "movq %rax,%rcx\n\t"
++                   "jrcxz 1f\n\t"
++                   "movq %gs:0x30,%rcx\n\t"
++                   "movb $1,0x340(%rcx)\n\t"
++                   "movq (%rsp),%rcx\n\t"
++                   "leaq 136(%rsp),%rsp\n\t"
++                   "jmpq *%rcx\n"
++                   "1:\tmovq -8(%rsp),%rcx\n\t"
++                   "jmpq *%rcx" )
++
++static BOOL native_clone_retry( ucontext_t *ucontext )
++{
++    ULONG64 ret = RIP_sig(ucontext), top, args[8];
++    ULONG_PTR rsp = RSP_sig(ucontext) - 136;
++
++    switch (RAX_sig(ucontext))
++    {
++    case __NR_clone:
++        top = RSI_sig(ucontext);
++        break;
++#ifdef __NR_clone3
++    case __NR_clone3:
++        if (!native_copy( args, (const void *)RDI_sig(ucontext), sizeof(args), FALSE )) return FALSE;
++        top = args[5] ? args[5] + args[6] : 0;
++        break;
++#endif
++    default:
++        return FALSE;
++    }
++    if (top && !native_copy( (void *)(ULONG_PTR)(top - sizeof(ret)), &ret, sizeof(ret), TRUE )) return FALSE;
++    if (!native_copy( (void *)rsp, &ret, sizeof(ret), TRUE )) return FALSE;
++    RSP_sig(ucontext) = rsp;
++    RIP_sig(ucontext) = top ? (ULONG_PTR)native_clone_new_stack : (ULONG_PTR)native_clone_same_stack;
++    return TRUE;
 +}
 +
 +static long emulate_native_sigprocmask( ucontext_t *ucontext )
@@ -206,7 +258,7 @@ index 36be4ee..93d0998 100644
  #endif
  
  /**********************************************************************
-@@ -2858,14 +2992,56 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,15 +3042,57 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
@@ -221,6 +273,7 @@ index 36be4ee..93d0998 100644
 +        if (libc_addr >= 0x700100000000 && (RIP_sig(ucontext) >> 32) > 0x7000)
              prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000,
                     max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000, &thread_data->syscall_dispatch );
+-        RIP_sig(ucontext) -= 2;
 +        if (RAX_sig(ucontext) == __NR_rt_sigreturn && native_sigreturn_addr())
 +        {
 +            RIP_sig(ucontext) = native_sigreturn_addr();
@@ -262,9 +315,10 @@ index 36be4ee..93d0998 100644
 +            thread_data->syscall_dispatch = 1;
 +            return;
 +        }
-         RIP_sig(ucontext) -= 2;
++        if (!native_clone_retry( ucontext )) RIP_sig(ucontext) -= 2;
          return;
      }
+ 
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
 index 19374cb..f0405af 100644
 --- a/dlls/ntdll/unix/unix_private.h
