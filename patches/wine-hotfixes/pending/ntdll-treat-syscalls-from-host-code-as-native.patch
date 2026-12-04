@@ -18,22 +18,24 @@ let the next NT syscall of a thread sharing that selector, such as the
 PE thread whose host thread made the call, run as a Linux syscall. The
 syscall runs with the caller's signal mask, so a blocking call can still
 be suspended; setting that mask is retried when a tracer cancels it.
-rt_sigprocmask is applied to the saved mask that sigreturn restores, and
-sigaltstack runs on the caller's stack and is copied to the saved stack
-that sigreturn restores. Caller pointers in both are accessed through
-process_vm_readv and process_vm_writev, so a bad pointer returns EFAULT
-as it does natively. rt_sigreturn continues at the libc restorer, which
-is always allowed, so a foreign signal handler that interrupted PE code
-returns to it with the selector at block. fork, execve and a clone
-without CLONE_VM or a new stack also run in the handler: the child gets
-its own copy of the frame and returns with the selector at block, and an
-exec that fails returns to the caller with it at block. vfork runs as a
-clone with CLONE_VFORK but without CLONE_VM, so the caller still waits
-for the child's exec or exit while the child cannot overwrite the
-handler frame. Only a clone that shares memory or switches stack and
-clone3 are retried from the caller's frame with the selector at allow.
-No range is derived from the trapping address, so no armed range covers
-a Wine view. On 47-bit hosts the range is unchanged.
+rt_sigprocmask is applied to the saved mask that sigreturn restores,
+without SIGSYS, since a blocked SIGSYS from the next trapped syscall
+would kill the process, and sigaltstack runs on the caller's stack and
+is copied to the saved stack that sigreturn restores. Caller pointers in
+both are accessed through process_vm_readv and process_vm_writev, so a
+bad pointer returns EFAULT as it does natively. rt_sigreturn continues
+at the libc restorer, which is always allowed, so a foreign signal
+handler that interrupted PE code returns to it with the selector at
+block. fork, execve and a clone without CLONE_VM or a new stack also run
+in the handler: the child gets its own copy of the frame and returns
+with the selector at block, and an exec that fails returns to the caller
+with it at block. vfork runs as a clone with CLONE_VFORK but without
+CLONE_VM, so the caller still waits for the child's exec or exit while
+the child cannot overwrite the handler frame. Only a clone that shares
+memory or switches stack and clone3 are retried from the caller's frame
+with the selector at allow. No range is derived from the trapping
+address, so no armed range covers a Wine view. On 47-bit hosts the range
+is unchanged.
 ---
  dlls/ntdll/unix/signal_x86_64.c | 136 +++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |   1 +
@@ -41,7 +43,7 @@ a Wine view. On 47-bit hosts the range is unchanged.
  3 files changed, 150 insertions(+), 2 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..c459d0c 100644
+index 36be4ee..57e4032 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -116,7 +118,7 @@ index 36be4ee..c459d0c 100644
 +        default: return -EINVAL;
 +        }
 +    }
-+    if (set) *mask = new & ~((1ul << (SIGKILL - 1)) | (1ul << (SIGSTOP - 1)));
++    if (set) *mask = new & ~((1ul << (SIGKILL - 1)) | (1ul << (SIGSTOP - 1)) | (1ul << (SIGSYS - 1)));
 +    if (oldset && !native_copy( oldset, &old, sizeof(old), TRUE )) return -EFAULT;
 +    return 0;
 +}
@@ -254,4 +256,3 @@ index 78fd26a..9196ce6 100644
   *
 -- 
 2.43.0
-
