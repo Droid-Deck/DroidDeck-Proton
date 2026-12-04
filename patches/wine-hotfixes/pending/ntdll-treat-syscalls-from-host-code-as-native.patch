@@ -17,22 +17,24 @@ back to block, as it was when the syscall trapped. Leaving it at allow
 let the next NT syscall of a thread sharing that selector, such as the
 PE thread whose host thread made the call, run as a Linux syscall. The
 syscall runs with the caller's signal mask, so a blocking call can still
-be suspended; setting that mask is retried when a tracer cancels it.
-rt_sigprocmask is applied to the saved mask that sigreturn restores,
-without SIGSYS, since a blocked SIGSYS from the next trapped syscall
-would kill the process, and sigaltstack runs on the caller's stack and
-is copied to the saved stack that sigreturn restores, even when the old
-stack cannot be written back. When the caller's stack disarmed itself
-for the handler, sigaltstack is answered from the saved stack. Caller
-pointers in both are accessed through process_vm_readv and
+be suspended; setting that mask is retried when a tracer cancels it, and
+if it still cannot be set the syscall is retried from the caller's frame
+instead. rt_sigprocmask is applied to the saved mask that sigreturn
+restores, without SIGSYS, since a blocked SIGSYS from the next trapped
+syscall would kill the process, and sigaltstack runs on the caller's
+stack and is copied to the saved stack that sigreturn restores, even
+when the old stack cannot be written back. When the caller's stack
+disarmed itself for the handler, sigaltstack is answered from the saved
+stack. Caller pointers in both are accessed through process_vm_readv and
 process_vm_writev, so a bad pointer returns EFAULT as it does natively.
 rt_sigreturn continues at the libc restorer, which is always allowed, so
 a foreign signal handler that interrupted PE code returns to it with the
 selector at block. fork, execve and a clone or clone3 without CLONE_VM
-or a new stack, and a clone3 whose arguments cannot be read, also run in
-the handler: the child gets its own copy of the frame and returns with
-the selector at block, and an exec that fails returns to the caller with
-it at block. vfork runs as a clone with CLONE_VFORK but without
+or a new stack, a clone or clone3 the kernel rejects for its flags, exit
+signal or stack, and a clone3 whose arguments cannot be read, also run
+in the handler: the child gets its own copy of the frame and returns
+with the selector at block, and an exec that fails returns to the caller
+with it at block. vfork runs as a clone with CLONE_VFORK but without
 CLONE_VM, so the caller still waits for the child's exec or exit while
 the child cannot overwrite the handler frame. Only a clone or clone3
 that shares memory or switches stack is retried from the caller's frame
@@ -40,13 +42,13 @@ with the selector at allow. No range is derived from the trapping
 address, so no armed range covers a Wine view. On 47-bit hosts the range
 is unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c | 162 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/signal_x86_64.c | 180 +++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |   1 +
  dlls/ntdll/unix/virtual.c       |  15 +++
- 3 files changed, 176 insertions(+), 2 deletions(-)
+ 3 files changed, 194 insertions(+), 2 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..3d9c842 100644
+index 36be4ee..93d0998 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -66,7 +68,7 @@ index 36be4ee..3d9c842 100644
  static inline int arch_prctl( int func, void *ptr ) { return syscall( __NR_arch_prctl, func, ptr ); }
  
  extern int alloc_fs_sel( int sel, void *base );
-@@ -2834,6 +2837,125 @@ static BOOL use_eos_syscall_hack;
+@@ -2834,6 +2837,137 @@ static BOOL use_eos_syscall_hack;
  static BOOL use_nascar25_hack;
  #ifdef __linux__
  static uintptr_t libc_addr, libc_size;
@@ -87,19 +89,31 @@ index 36be4ee..3d9c842 100644
 +    return TRUE;
 +}
 +
++static BOOL native_clone_flags_valid( ULONG64 flags )
++{
++    if ((flags & (CLONE_NEWNS | CLONE_FS)) == (CLONE_NEWNS | CLONE_FS)) return FALSE;
++    if ((flags & (CLONE_NEWUSER | CLONE_FS)) == (CLONE_NEWUSER | CLONE_FS)) return FALSE;
++    if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) return FALSE;
++    if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return FALSE;
++    if ((flags & CLONE_THREAD) && (flags & (CLONE_NEWUSER | CLONE_NEWPID))) return FALSE;
++    return TRUE;
++}
++
 +static BOOL native_syscall_needs_frame( const ucontext_t *ucontext )
 +{
 +    switch (RAX_sig(ucontext))
 +    {
 +    case __NR_clone:
++        if (!native_clone_flags_valid( RDI_sig(ucontext) )) return FALSE;
 +        return (RDI_sig(ucontext) & CLONE_VM) || RSI_sig(ucontext);
 +#ifdef __NR_clone3
 +    case __NR_clone3:
 +    {
-+        ULONG64 args[7];
++        ULONG64 args[8];
 +
 +        if (RSI_sig(ucontext) < sizeof(args) || !native_copy( args, (const void *)RDI_sig(ucontext), sizeof(args), FALSE ))
 +            return FALSE;
++        if (!native_clone_flags_valid( args[0] ) || (args[4] & ~(ULONG64)CSIGNAL) || !args[5] != !args[6]) return FALSE;
 +        return (args[0] & CLONE_VM) || args[5];
 +    }
 +#endif
@@ -192,7 +206,7 @@ index 36be4ee..3d9c842 100644
  #endif
  
  /**********************************************************************
-@@ -2858,14 +2980,50 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,14 +2992,56 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
@@ -231,13 +245,19 @@ index 36be4ee..3d9c842 100644
 +            long ret;
 +
 +            while (!(masked = !pthread_sigmask( SIG_SETMASK, &ucontext->uc_sigmask, &mask )) && ++tries < 64);
++            if (!masked)
++            {
++                errno = err;
++                RIP_sig(ucontext) -= 2;
++                return;
++            }
 +            if (RAX_sig(ucontext) == __NR_vfork)
 +                ret = syscall( __NR_clone, CLONE_VFORK | SIGCHLD, 0, NULL, NULL, 0 );
 +            else
 +                ret = syscall( RAX_sig(ucontext), RDI_sig(ucontext), RSI_sig(ucontext), RDX_sig(ucontext),
 +                               R10_sig(ucontext), R8_sig(ucontext), R9_sig(ucontext) );
 +            RAX_sig(ucontext) = ret == -1 ? -errno : ret;
-+            for (tries = 0; masked && tries < 64 && pthread_sigmask( SIG_SETMASK, &mask, NULL ); tries++);
++            for (tries = 0; tries < 64 && pthread_sigmask( SIG_SETMASK, &mask, NULL ); tries++);
 +            errno = err;
 +            thread_data->syscall_dispatch = 1;
 +            return;

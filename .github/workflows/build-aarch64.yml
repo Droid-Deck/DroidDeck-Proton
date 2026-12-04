@@ -302,6 +302,7 @@ jobs:
           has dlls/ntdll/unix/signal_x86_64.c "RAX_sig(ucontext) = RAX_sig(ucontext) == __NR_sigaltstack ? emulate_native_sigaltstack( ucontext )"
           has dlls/ntdll/unix/signal_x86_64.c "ret = syscall( __NR_clone, CLONE_VFORK | SIGCHLD, 0, NULL, NULL, 0 );"
           has dlls/ntdll/unix/signal_x86_64.c "return (args[0] & CLONE_VM) || args[5];"
+          has dlls/ntdll/unix/signal_x86_64.c "if (!native_clone_flags_valid( RDI_sig(ucontext) )) return FALSE;"
           has dlls/ntdll/unix/virtual.c "BOOL virtual_is_view_address( const void *addr )"
           exit $fail
 
