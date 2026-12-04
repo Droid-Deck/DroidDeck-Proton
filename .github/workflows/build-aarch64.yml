@@ -297,8 +297,9 @@ jobs:
           has dlls/ntdll/unix/signal_x86_64.c "max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000"
           has dlls/ntdll/unix/signal_x86_64.c "!virtual_is_view_address( (char *)RIP_sig(ucontext) - 2 )"
           has dlls/ntdll/unix/signal_x86_64.c "else if (!native_syscall_needs_frame( ucontext ))"
-          has dlls/ntdll/unix/signal_x86_64.c "RAX_sig(ucontext) = emulate_native_sigprocmask( ucontext );"
           has dlls/ntdll/unix/signal_x86_64.c "RIP_sig(ucontext) = native_sigreturn_addr();"
+          has dlls/ntdll/unix/signal_x86_64.c ": emulate_native_sigprocmask( ucontext );"
+          has dlls/ntdll/unix/signal_x86_64.c "RAX_sig(ucontext) = RAX_sig(ucontext) == __NR_sigaltstack ? emulate_native_sigaltstack( ucontext )"
           has dlls/ntdll/unix/signal_x86_64.c "ret = syscall( __NR_clone, CLONE_VFORK | SIGCHLD, 0, NULL, NULL, 0 );"
           has dlls/ntdll/unix/virtual.c "BOOL virtual_is_view_address( const void *addr )"
           exit $fail
