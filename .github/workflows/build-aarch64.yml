@@ -299,6 +299,7 @@ jobs:
           has dlls/ntdll/unix/signal_x86_64.c "else if (!native_syscall_needs_frame( RAX_sig(ucontext) ))"
           has dlls/ntdll/unix/signal_x86_64.c "RAX_sig(ucontext) = emulate_native_sigprocmask( ucontext );"
           has dlls/ntdll/unix/signal_x86_64.c "RIP_sig(ucontext) = native_sigreturn_addr();"
+          has dlls/ntdll/unix/signal_x86_64.c "ret = syscall( __NR_clone, CLONE_VFORK | SIGCHLD, 0, NULL, NULL, 0 );"
           has dlls/ntdll/unix/virtual.c "BOOL virtual_is_view_address( const void *addr )"
           exit $fail
 
