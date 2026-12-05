@@ -47,13 +47,13 @@ stub takes it from the thread's TEB instead. No range is derived from
 the trapping address, so no armed range covers a Wine view. On 47-bit
 hosts the range is unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c | 285 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/signal_x86_64.c | 265 +++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |   1 +
  dlls/ntdll/unix/virtual.c       |  15 ++
- 3 files changed, 298 insertions(+), 3 deletions(-)
+ 3 files changed, 278 insertions(+), 3 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..bb7714a 100644
+index 36be4ee..768f532 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -89,7 +89,7 @@ index 36be4ee..bb7714a 100644
  
  static inline struct amd64_thread_data *amd64_thread_data(void)
  {
-@@ -2834,6 +2839,237 @@ static BOOL use_eos_syscall_hack;
+@@ -2834,6 +2839,216 @@ static BOOL use_eos_syscall_hack;
  static BOOL use_nascar25_hack;
  #ifdef __linux__
  static uintptr_t libc_addr, libc_size;
@@ -138,8 +138,6 @@ index 36be4ee..bb7714a 100644
 +        return (args[0] & CLONE_VM) || args[5];
 +    }
 +#endif
-+    case __NR_rt_sigreturn:
-+        return TRUE;
 +    }
 +    return FALSE;
 +}
@@ -304,30 +302,11 @@ index 36be4ee..bb7714a 100644
 +    return ret;
 +}
 +
-+#ifndef SA_RESTORER
-+#define SA_RESTORER 0x04000000
-+#endif
-+
-+static ULONG_PTR native_sigreturn_addr(void)
-+{
-+    static ULONG_PTR addr;
-+    struct
-+    {
-+        void *handler;
-+        unsigned long flags;
-+        void *restorer;
-+        unsigned long mask;
-+    } act;
-+
-+    if (!addr && !syscall( __NR_rt_sigaction, SIGSYS, NULL, &act, sizeof(act.mask) ) &&
-+        (act.flags & SA_RESTORER) && (ULONG_PTR)act.restorer - libc_addr < libc_size)
-+        addr = (ULONG_PTR)act.restorer;
-+    return addr;
-+}
++static ULONG_PTR native_restorer;
  #endif
  
  /**********************************************************************
-@@ -2858,15 +3094,58 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,15 +3073,58 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
@@ -344,9 +323,9 @@ index 36be4ee..bb7714a 100644
              prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000,
                     max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000, &thread_data->syscall_dispatch );
 -        RIP_sig(ucontext) -= 2;
-+        if (RAX_sig(ucontext) == __NR_rt_sigreturn && native_sigreturn_addr())
++        if (RAX_sig(ucontext) == __NR_rt_sigreturn)
 +        {
-+            RIP_sig(ucontext) = native_sigreturn_addr();
++            RIP_sig(ucontext) = native_restorer;
 +            thread_data->syscall_dispatch = 1;
 +            errno = err;
 +            return;
@@ -389,6 +368,14 @@ index 36be4ee..bb7714a 100644
          return;
      }
  
+@@ -3165,6 +3423,7 @@ void signal_init_process(void)
+         }
+         else
+         {
++            native_restorer = (ULONG_PTR)act.sa_restorer;
+             /* We don't unset the env since child processes also need to inherit the same syscall hack */
+             use_eos_syscall_hack = (env = getenv("PROTON_SYSCALL_HACK")) && !strcmp(env, "1");
+             if (use_eos_syscall_hack) ERR_(seh)("Using EAC bootstrapper (EOS) syscall workaround!\n");
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
 index 19374cb..f0405af 100644
 --- a/dlls/ntdll/unix/unix_private.h
