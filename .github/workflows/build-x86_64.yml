@@ -255,9 +255,21 @@ jobs:
           esac
           built=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
           [ "$built" = "$GITHUB_SHA" ] || { echo "::error::$TAG was built from $built, not $GITHUB_SHA; both halves of a release come from one commit"; exit 1; }
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qxF "$NAME.tar.gz"; then
-            [ "$state" = prerelease ] || { echo "::error::$TAG is stable and already has $NAME.tar.gz; refusing to replace it"; exit 1; }
-          fi
+          assets=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          has() { printf '%s\n' "$assets" | grep -qxF "$1"; }
           cd out
           sha512sum -c "$NAME.sha512sum"
-          gh release upload "$TAG" "$NAME.tar.gz" "$NAME.sha512sum" -R "$GITHUB_REPOSITORY" --clobber
+          if [ "$state" = prerelease ]; then
+            gh release upload "$TAG" "$NAME.tar.gz" "$NAME.sha512sum" -R "$GITHUB_REPOSITORY" --clobber
+          elif ! has "$NAME.tar.gz"; then
+            gh release upload "$TAG" "$NAME.tar.gz" -R "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" "$NAME.sha512sum" -R "$GITHUB_REPOSITORY" --clobber
+          elif ! has "$NAME.sha512sum"; then
+            mkdir ../published
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$NAME.tar.gz" -D ../published
+            (cd ../published && sha512sum "$NAME.tar.gz" > "$NAME.sha512sum")
+            gh release upload "$TAG" "../published/$NAME.sha512sum" -R "$GITHUB_REPOSITORY"
+          else
+            echo "::error::$TAG is stable and already has $NAME.tar.gz; refusing to replace it"
+            exit 1
+          fi
