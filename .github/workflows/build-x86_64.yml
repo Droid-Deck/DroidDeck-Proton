@@ -5,6 +5,10 @@ on:
     branches: [feat/x86_64-build]
   workflow_dispatch:
     inputs:
+      publish:
+        description: "Add the tarball to the DroidDeck-Proton release of this version, built from this commit (main only)"
+        type: boolean
+        default: false
       compare_with:
         description: "Release tag whose tarball the new one is compared with"
         type: string
@@ -221,3 +225,51 @@ jobs:
           [ $# -eq 1 ] && [ -f "$1" ] || { echo "expected one x86_64 tarball in $COMPARE_WITH, found: $*"; exit 1; }
           ls -l old new
           python3 banner-proton/compare-tarballs.py "$1" new/$NAME.tar.gz
+
+  release:
+    name: Release
+    needs: [meta, verify]
+    if: "!cancelled() && needs.verify.result == 'success' && inputs.publish && github.ref == 'refs/heads/main'"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.meta.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.meta.outputs.build_name }}
+          path: out
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NAME="${{ needs.meta.outputs.build_name }}"
+          TAG="DroidDeck-Proton-${{ needs.meta.outputs.version }}"
+          state=$(bash .github/release-state.sh "$TAG")
+          case "$state" in
+            prerelease|stable) ;;
+            *) echo "::error::$TAG is not published ($state); publish the aarch64 build of this commit first"; exit 1 ;;
+          esac
+          built=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
+          [ "$built" = "$GITHUB_SHA" ] || { echo "::error::$TAG was built from $built, not $GITHUB_SHA; both halves of a release come from one commit"; exit 1; }
+          assets=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          has() { printf '%s\n' "$assets" | grep -qxF "$1"; }
+          cd out
+          sha512sum -c "$NAME.sha512sum"
+          if [ "$state" = prerelease ]; then
+            gh release upload "$TAG" "$NAME.tar.gz" "$NAME.sha512sum" -R "$GITHUB_REPOSITORY" --clobber
+          elif ! has "$NAME.tar.gz"; then
+            gh release upload "$TAG" "$NAME.tar.gz" -R "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" "$NAME.sha512sum" -R "$GITHUB_REPOSITORY" --clobber
+          elif ! has "$NAME.sha512sum"; then
+            mkdir ../published
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$NAME.tar.gz" -D ../published
+            (cd ../published && sha512sum "$NAME.tar.gz" > "$NAME.sha512sum")
+            gh release upload "$TAG" "../published/$NAME.sha512sum" -R "$GITHUB_REPOSITORY"
+          else
+            echo "::error::$TAG is stable and already has $NAME.tar.gz; refusing to replace it"
+            exit 1
+          fi

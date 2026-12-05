@@ -370,8 +370,11 @@ aarch64 builds.
 - **`Build DroidDeck-Proton (aarch64)`** – GE's `configure.sh --target-arch=arm64`, split into parallel
   groups (graphics, FEX, misc, media → Wine, then assemble). Output is stripped (Wine-Mono debug files
   removed) and packed as `DroidDeck-Proton-<version>-aarch64.tar.gz` + `.sha512sum` in GE's layout.
-  Inputs: **publish** (release from main), **prerelease** (not marked latest), **compare_with** (diff
+  Inputs: **publish** (release from main; a published version stays on its commit), **prerelease** (not marked latest), **compare_with** (diff
   against an earlier release).
+- **`Build DroidDeck-Proton (x86_64)`** – the same sources for x86-64, packed as
+  `DroidDeck-Proton-<version>-x86_64.tar.gz` + `.sha512sum`. Input **publish** (from main) adds both files to
+  the release of that version, which must already exist and be built from the same commit.
 - **Caches** – each group's output is keyed by its sources and skipped when cached; per-group ccache;
   SDK image cache.
 - **CI guards** – Wine protocol and ntdll exports unchanged; tier 6 and 7 fixes and the winedmo row order fix present in source and

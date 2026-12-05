@@ -452,6 +452,9 @@ jobs:
     needs: [meta, assemble, verify, protocol]
     if: "!cancelled() && needs.verify.result == 'success' && needs.protocol.result == 'success' && inputs.publish && github.ref == 'refs/heads/main'"
     runs-on: ubuntu-24.04-arm
+    concurrency:
+      group: release-${{ needs.meta.outputs.version }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -502,6 +505,8 @@ jobs:
           state=$(bash ../.github/release-state.sh "$TAG")
           case "$state" in
             prerelease)
+              built=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
+              [ "$built" = "$GITHUB_SHA" ] || { echo "::error::$TAG was built from $built, not $GITHUB_SHA; bump banner-proton/VERSION to publish another commit"; exit 1; }
               gh release upload "$TAG" "$NAME.tar.gz" "$NAME.sha512sum" "$NAME.build-info.json" --clobber
               gh release edit "$TAG" --notes-file "$notes" $kind
               ;;
