@@ -1,0 +1,136 @@
+From: maxjivi05 <maxjividen@gmail.com>
+Subject: [PATCH] ntdll: retry blocking signals when a tracer drops the sigprocmask call
+
+A ptrace injector that stops a thread at the rt_sigprocmask entry, runs code
+in it and restores the saved entry registers makes the syscall return ENOSYS
+without blocking anything or writing the old mask. Wine then restored an
+uninitialized sigset_t as the thread mask, which can block SIGSYS, SIGSEGV
+and SIGBUS for the rest of the thread's life; the next syscall user dispatch
+trap then kills the process. Retry the call once when it fails so the old
+mask is always valid.
+---
+diff --git a/dlls/ntdll/unix/esync.c b/dlls/ntdll/unix/esync.c
+index de02a56..9de2424 100644
+--- a/dlls/ntdll/unix/esync.c
++++ b/dlls/ntdll/unix/esync.c
+@@ -181,7 +181,7 @@ void esync_release( unsigned int shm_idx )
+ 
+ static void block_signals( sigset_t *old )
+ {
+-    pthread_sigmask( SIG_BLOCK, &block_set, old );
++    block_signal_set( &block_set, old );
+ }
+ 
+ static void restore_signals( const sigset_t *old )
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 272b0b3..d0c83d1 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -986,7 +986,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
+ 
+     /* Do not dispatch APCs after killing the other threads until process_exiting
+      * is set: they may need a mutex left locked by one of those threads. */
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    block_signal_set( &server_block_set, &sigset );
+     SERVER_START_REQ( terminate_process )
+     {
+         req->handle    = wine_server_obj_handle( handle );
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 267cae6..e385451 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -335,7 +335,7 @@ unsigned int CDECL wine_server_call( void *req_ptr )
+     sigset_t old_set;
+     unsigned int ret;
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++    block_signal_set( &server_block_set, &old_set );
+     ret = server_call_unlocked( req_ptr );
+     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+     return ret;
+@@ -353,12 +353,19 @@ NTSTATUS unixcall_wine_server_call( void *args )
+ }
+ 
+ 
++void block_signal_set( const sigset_t *set, sigset_t *old_set )
++{
++    if (pthread_sigmask( SIG_BLOCK, set, old_set ))
++        pthread_sigmask( SIG_BLOCK, set, old_set );
++}
++
++
+ /***********************************************************************
+  *           server_enter_uninterrupted_section
+  */
+ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+ {
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    block_signal_set( &server_block_set, sigset );
+     mutex_lock( mutex );
+ }
+ 
+@@ -767,7 +774,7 @@ unsigned int server_select( const union select_op *select_op, data_size_t size,
+ 
+     do
+     {
+-        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++        block_signal_set( &server_block_set, &old_set );
+         for (;;)
+         {
+             SERVER_START_REQ( select )
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 0601363..15b73fa 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -376,7 +376,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
+     if (arm64_data->suspend_pending && !cpu_area->InSyscallCallback && !cpu_area->InSimulation)
+     {
+         sigset_t old_set;
+-        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++        block_signal_set( &server_block_set, &old_set );
+         *cpu_area->SuspendDoorbell = 0;
+         arm64_data->suspend_pending = FALSE;
+         wait_suspend( context );
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 8d341cc..e064786 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1525,7 +1525,7 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
+         return status;
+     }
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    block_signal_set( &server_block_set, &sigset );
+ 
+     free_killed_threads();
+ 
+@@ -1654,7 +1654,7 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
+         return status;
+     }
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    block_signal_set( &server_block_set, &sigset );
+ 
+     if ((status = virtual_alloc_teb( &teb ))) goto done;
+ 
+@@ -1805,7 +1805,7 @@ NTSTATUS send_debug_event( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_c
+ 
+     if (!peb->BeingDebugged) return 0;  /* no debugger present */
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++    block_signal_set( &server_block_set, &old_set );
+ 
+     for (i = 0; i < min( rec->NumberParameters, EXCEPTION_MAXIMUM_PARAMETERS ); i++)
+         params[i] = rec->ExceptionInformation[i];
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 19374cb..be7cff6 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -249,6 +249,7 @@ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_
+ extern void start_server( BOOL debug );
+ 
+ extern unsigned int server_call_unlocked( void *req_ptr );
++extern void block_signal_set( const sigset_t *set, sigset_t *old_set );
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+ extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+ extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,

@@ -292,6 +292,20 @@ jobs:
           has dlls/winedmo/unix_transform.c "t->drain_packet_pending && !send_drain_packets( t )"
           has dlls/winedmo/unix_transform.c "reset_parser( t );" 2
           has dlls/winedmo/unix_transform.c "t->draining = false;" 2
+          has dlls/ntdll/unix/virtual.c "if (base >= host_addr_space_limit)"
+          has dlls/ntdll/unix/virtual.c "max( host_addr_space_limit, address_space_limit )"
+          has dlls/ntdll/unix/signal_x86_64.c "max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000"
+          has dlls/ntdll/unix/signal_x86_64.c "!virtual_is_view_address( (char *)RIP_sig(ucontext) - 2 )"
+          has dlls/ntdll/unix/signal_x86_64.c "else if (!native_syscall_needs_frame( ucontext ))"
+          has dlls/ntdll/unix/signal_x86_64.c "native_restorer = (ULONG_PTR)act.sa_restorer;"
+          has dlls/ntdll/unix/signal_x86_64.c ": emulate_native_sigprocmask( ucontext );"
+          has dlls/ntdll/unix/signal_x86_64.c "RAX_sig(ucontext) = RAX_sig(ucontext) == __NR_sigaltstack ? emulate_native_sigaltstack( ucontext )"
+          has dlls/ntdll/unix/signal_x86_64.c "ret = syscall( __NR_clone, CLONE_VFORK | SIGCHLD, 0, NULL, NULL, 0 );"
+          has dlls/ntdll/unix/signal_x86_64.c "return (args[0] & CLONE_VM) || args[5];"
+          has dlls/ntdll/unix/signal_x86_64.c "if (!native_clone_flags_valid( RDI_sig(ucontext) )) return FALSE;"
+          has dlls/ntdll/unix/signal_x86_64.c "native_syscall_retry( ucontext );" 2
+          has dlls/ntdll/unix/signal_x86_64.c "else RIP_sig(ucontext) = (ULONG_PTR)native_syscall_teb;"
+          has dlls/ntdll/unix/virtual.c "BOOL virtual_is_view_address( const void *addr )"
           exit $fail
 
   verify:

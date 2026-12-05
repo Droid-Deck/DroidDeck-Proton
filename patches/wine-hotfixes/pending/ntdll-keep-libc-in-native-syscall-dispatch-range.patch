@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Wed, 2 Dec 2026 20:28:09 -0500
+Subject: [PATCH] ntdll: Keep libc inside the re-armed syscall dispatch range.
+
+When a native syscall from above 0x700000000000 arrives, the handler
+re-arms syscall user dispatch with 0x700100000000-0x7fffffff0000 as the
+allowed range. On a 47-bit host that range holds libc, so libc syscalls
+made while the selector blocks, such as rt_sigreturn from the signal
+restorer, still run. On hosts with a smaller address space libc lies
+below the range and those syscalls trapped again.
+
+Only re-arm the range when it holds libc. Otherwise the thread keeps its
+current range, which holds libc, and the syscall is retried from the
+caller's frame: the handler leaves the selector at allow, so the retry
+runs as a Linux syscall. On 47-bit hosts the range is unchanged.
+---
+ dlls/ntdll/unix/signal_x86_64.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 8c8361f..1670250 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2832,6 +2832,9 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ 
+ static BOOL use_eos_syscall_hack;
+ static BOOL use_nascar25_hack;
++#ifdef __linux__
++static uintptr_t libc_addr, libc_size;
++#endif
+ 
+ /**********************************************************************
+  *		sigsys_handler
+@@ -2860,8 +2863,9 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+         struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
+ 
+         TRACE_(seh)( "handling native syscall.\n" );
+-        prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000, 0x7fffffff0000 - 0x700100000000,
+-               &thread_data->syscall_dispatch );
++        if (libc_addr >= 0x700100000000)
++            prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000,
++                   max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000, &thread_data->syscall_dispatch );
+         RIP_sig(ucontext) -= 2;
+         return;
+     }
+@@ -3067,8 +3071,6 @@ static void *mac_thread_gsbase(void)
+ #endif
+ 
+ #ifdef __linux__
+-static uintptr_t libc_addr, libc_size;
+-
+ static int libc_addr_cb( struct dl_phdr_info *info, size_t info_size, void *arg )
+ {
+     uintptr_t restorer_addr = (uintptr_t)arg;
+-- 
+2.43.0
+

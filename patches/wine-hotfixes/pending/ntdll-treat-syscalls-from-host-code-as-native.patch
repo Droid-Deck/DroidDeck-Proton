@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Thu, 3 Dec 2026 01:00:00 -0500
+Subject: [PATCH] ntdll: Treat syscalls from host code outside Wine views as
+ native.
+
+With native syscall hacks on, a syscall trapped from above 0x700000000000
+re-arms syscall user dispatch so host code there keeps making Linux
+syscalls. On a 47-bit host all host libraries live in that range. On hosts
+with a smaller address space they sit lower, so a host library loaded at
+run time, such as the module Easy Anti-Cheat loads from a memfd, traps and
+its Linux syscalls are dispatched as NT syscalls.
+
+Also treat a trapped syscall as native when its instruction is in no
+Wine view. The trapped syscall runs in the handler and the selector goes
+back to block, as it was when the syscall trapped. Leaving it at allow
+let the next NT syscall of a thread sharing that selector, such as the
+PE thread whose host thread made the call, run as a Linux syscall. The
+syscall runs with the caller's signal mask, so a blocking call can still
+be suspended; setting that mask is retried when a tracer cancels it, and
+if it still cannot be set the syscall runs from the same kind of stub on
+the caller's frame described below, so it too returns with the selector
+at block. rt_sigprocmask is applied to the saved mask that sigreturn
+restores, without SIGSYS, since a blocked SIGSYS from the next trapped
+syscall would kill the process, and sigaltstack runs on the caller's
+stack and is copied to the saved stack that sigreturn restores, even
+when the old stack cannot be written back. When the caller's stack
+disarmed itself for the handler, sigaltstack is answered from the saved
+stack. Caller pointers in both are accessed through process_vm_readv and
+process_vm_writev, so a bad pointer returns EFAULT as it does natively.
+rt_sigreturn continues at the libc restorer, which is always allowed, so
+a foreign signal handler that interrupted PE code returns to it with the
+selector at block. fork, execve and a clone or clone3 without CLONE_VM
+or a new stack, a clone or clone3 the kernel rejects for its flags, exit
+signal or stack, and a clone3 whose arguments cannot be read, also run
+in the handler: the child gets its own copy of the frame and returns
+with the selector at block, and an exec that fails returns to the caller
+with it at block. vfork runs as a clone with CLONE_VFORK but without
+CLONE_VM, so the caller still waits for the child's exec or exit while
+the child cannot overwrite the handler frame. Only a clone or clone3
+that shares memory or switches stack is run outside the handler, from a
+stub that makes the call on the caller's registers and stack: the caller
+then gets the selector back at block whether the call succeeded or
+failed, and a child on a new stack continues at the caller's return
+address. When the caller's stack cannot hold the return address, the
+stub takes it from the thread's TEB instead. No range is derived from
+the trapping address, so no armed range covers a Wine view. On 47-bit
+hosts the range is unchanged.
+---
+ dlls/ntdll/unix/signal_x86_64.c | 270 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/unix_private.h  |   1 +
+ dlls/ntdll/unix/virtual.c       |  15 ++
+ 3 files changed, 283 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 36be4ee..ea3a75e 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <stdlib.h>
+@@ -105,6 +106,8 @@ static USHORT fs32_sel;  /* selector for %fs in 32-bit mode */
+ #ifdef linux
+ 
+ #include <asm/prctl.h>
++#include <sched.h>
++#include <sys/uio.h>
+ static inline int arch_prctl( int func, void *ptr ) { return syscall( __NR_arch_prctl, func, ptr ); }
+ 
+ extern int alloc_fs_sel( int sel, void *base );
+@@ -520,6 +523,7 @@ struct amd64_thread_data
+     DWORD                 fs;            /* 0338 WOW TEB selector */
+     DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
+     char                  syscall_dispatch; /* 0340 */
++    ULONG_PTR             syscall_return;
+ };
+ 
+ C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
+@@ -529,6 +533,7 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, ins
+ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, fs ) == 0x338 );
+ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, mxcsr ) == 0x33c );
+ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, syscall_dispatch ) == 0x340 );
++C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, syscall_return ) == 0x348 );
+ 
+ static inline struct amd64_thread_data *amd64_thread_data(void)
+ {
+@@ -2834,6 +2839,221 @@ static BOOL use_eos_syscall_hack;
+ static BOOL use_nascar25_hack;
+ #ifdef __linux__
+ static uintptr_t libc_addr, libc_size;
++
++static BOOL native_copy( void *dst, const void *src, size_t size, BOOL to_caller )
++{
++    struct iovec local, remote;
++    ssize_t ret;
++
++    local.iov_base = to_caller ? (void *)src : dst;
++    local.iov_len = size;
++    remote.iov_base = to_caller ? dst : (void *)src;
++    remote.iov_len = size;
++    ret = syscall( to_caller ? __NR_process_vm_writev : __NR_process_vm_readv, getpid(), &local, 1, &remote, 1, 0 );
++    if (ret == size) return TRUE;
++    if (ret != -1 || (errno != ENOSYS && errno != EPERM)) return FALSE;
++    memcpy( dst, src, size );
++    return TRUE;
++}
++
++static BOOL native_clone_flags_valid( ULONG64 flags )
++{
++    if ((flags & (CLONE_NEWNS | CLONE_FS)) == (CLONE_NEWNS | CLONE_FS)) return FALSE;
++    if ((flags & (CLONE_NEWUSER | CLONE_FS)) == (CLONE_NEWUSER | CLONE_FS)) return FALSE;
++    if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) return FALSE;
++    if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return FALSE;
++    if ((flags & CLONE_THREAD) && (flags & (CLONE_NEWUSER | CLONE_NEWPID))) return FALSE;
++    return TRUE;
++}
++
++static BOOL native_syscall_needs_frame( const ucontext_t *ucontext )
++{
++    switch (RAX_sig(ucontext))
++    {
++    case __NR_clone:
++        if (!native_clone_flags_valid( RDI_sig(ucontext) )) return FALSE;
++        return (RDI_sig(ucontext) & CLONE_VM) || RSI_sig(ucontext);
++#ifdef __NR_clone3
++    case __NR_clone3:
++    {
++        ULONG64 args[8];
++
++        if (RSI_sig(ucontext) < sizeof(args) || !native_copy( args, (const void *)RDI_sig(ucontext), sizeof(args), FALSE ))
++            return FALSE;
++        if (!native_clone_flags_valid( args[0] ) || (args[4] & ~(ULONG64)CSIGNAL) || !args[5] != !args[6]) return FALSE;
++        return (args[0] & CLONE_VM) || args[5];
++    }
++#endif
++    }
++    return FALSE;
++}
++
++extern void native_syscall_stack(void);
++__ASM_GLOBAL_FUNC( native_syscall_stack,
++                   "syscall\n\t"
++                   "movb $1,%gs:0x340\n\t"
++                   "movq (%rsp),%rcx\n\t"
++                   "leaq 136(%rsp),%rsp\n\t"
++                   "jmpq *%rcx" )
++
++extern void native_syscall_teb(void);
++__ASM_GLOBAL_FUNC( native_syscall_teb,
++                   "syscall\n\t"
++                   "movq %gs:0x348,%rcx\n\t"
++                   "movq $0,%gs:0x348\n\t"
++                   "movb $1,%gs:0x340\n\t"
++                   "jmpq *%rcx" )
++
++extern void native_clone_new_stack(void);
++__ASM_GLOBAL_FUNC( native_clone_new_stack,
++                   "syscall\n\t"
++                   "movq %rax,%rcx\n\t"
++                   "jrcxz 1f\n\t"
++                   "movb $1,%gs:0x340\n\t"
++                   "movq (%rsp),%rcx\n\t"
++                   "leaq 136(%rsp),%rsp\n\t"
++                   "jmpq *%rcx\n"
++                   "1:\tmovq -8(%rsp),%rcx\n\t"
++                   "jmpq *%rcx" )
++
++extern void native_clone_same_teb(void);
++__ASM_GLOBAL_FUNC( native_clone_same_teb,
++                   "syscall\n\t"
++                   "movq %rax,%rcx\n\t"
++                   "jrcxz 1f\n\t"
++                   "movq %gs:0x348,%rcx\n\t"
++                   "movq $0,%gs:0x348\n\t"
++                   "movb $1,%gs:0x340\n\t"
++                   "jmpq *%rcx\n"
++                   "1:\tmovq %gs:0x348,%rcx\n\t"
++                   "jmpq *%rcx" )
++
++extern void native_clone_new_teb(void);
++__ASM_GLOBAL_FUNC( native_clone_new_teb,
++                   "syscall\n\t"
++                   "movq %rax,%rcx\n\t"
++                   "jrcxz 1f\n\t"
++                   "movq %gs:0x348,%rcx\n\t"
++                   "movq $0,%gs:0x348\n\t"
++                   "movb $1,%gs:0x340\n\t"
++                   "jmpq *%rcx\n"
++                   "1:\tmovq -8(%rsp),%rcx\n\t"
++                   "jmpq *%rcx" )
++
++static void native_syscall_retry( ucontext_t *ucontext )
++{
++    struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
++    ULONG64 ret = RIP_sig(ucontext), top = 0, flags = 0, args[8];
++    ULONG_PTR rsp = RSP_sig(ucontext) - 136;
++
++    switch (RAX_sig(ucontext))
++    {
++    case __NR_clone:
++        flags = RDI_sig(ucontext);
++        top = RSI_sig(ucontext);
++        break;
++#ifdef __NR_clone3
++    case __NR_clone3:
++        if (native_copy( args, (const void *)RDI_sig(ucontext), sizeof(args), FALSE ))
++        {
++            flags = args[0];
++            if (args[5]) top = args[5] + args[6];
++        }
++        break;
++#endif
++    case __NR_vfork:
++        flags = CLONE_VM;
++        break;
++    }
++    if (top)
++    {
++        native_copy( (void *)(ULONG_PTR)(top - sizeof(ret)), &ret, sizeof(ret), TRUE );
++        if (native_copy( (void *)rsp, &ret, sizeof(ret), TRUE ))
++        {
++            RSP_sig(ucontext) = rsp;
++            RIP_sig(ucontext) = (ULONG_PTR)native_clone_new_stack;
++            return;
++        }
++    }
++    else if (!(flags & CLONE_VM) && native_copy( (void *)rsp, &ret, sizeof(ret), TRUE ))
++    {
++        RSP_sig(ucontext) = rsp;
++        RIP_sig(ucontext) = (ULONG_PTR)native_syscall_stack;
++        return;
++    }
++    if (thread_data->syscall_return)
++    {
++        RAX_sig(ucontext) = -EFAULT;
++        thread_data->syscall_dispatch = 1;
++        return;
++    }
++    thread_data->syscall_return = ret;
++    if (top) RIP_sig(ucontext) = (ULONG_PTR)native_clone_new_teb;
++    else if (flags & CLONE_VM) RIP_sig(ucontext) = (ULONG_PTR)native_clone_same_teb;
++    else RIP_sig(ucontext) = (ULONG_PTR)native_syscall_teb;
++}
++
++static long emulate_native_sigprocmask( ucontext_t *ucontext )
++{
++    const void *set = (const void *)RSI_sig(ucontext);
++    void *oldset = (void *)RDX_sig(ucontext);
++    unsigned long *mask = (unsigned long *)&ucontext->uc_sigmask;
++    unsigned long old = *mask, new;
++
++    if (R10_sig(ucontext) != sizeof(*mask)) return -EINVAL;
++    if (set)
++    {
++        if (!native_copy( &new, set, sizeof(new), FALSE )) return -EFAULT;
++        switch (RDI_sig(ucontext))
++        {
++        case SIG_BLOCK: new |= old; break;
++        case SIG_UNBLOCK: new = old & ~new; break;
++        case SIG_SETMASK: break;
++        default: return -EINVAL;
++        }
++    }
++    if (set) *mask = new & ~((1ul << (SIGKILL - 1)) | (1ul << (SIGSTOP - 1)) | (1ul << (SIGSYS - 1)));
++    if (oldset && !native_copy( oldset, &old, sizeof(old), TRUE )) return -EFAULT;
++    return 0;
++}
++
++#ifndef SS_AUTODISARM
++#define SS_AUTODISARM (1u << 31)
++#endif
++
++static long emulate_native_sigaltstack( ucontext_t *ucontext )
++{
++    ULONG_PTR sp = (RSP_sig(ucontext) - 256) & ~15;
++    const void *set = (const void *)RDI_sig(ucontext);
++    void *oldset = (void *)RSI_sig(ucontext);
++    stack_t old = ucontext->uc_stack, live, new;
++    long ret;
++
++    if ((old.ss_flags & SS_AUTODISARM) && !syscall( __NR_sigaltstack, NULL, &live ) && (live.ss_flags & SS_DISABLE))
++    {
++        if (set)
++        {
++            if (!native_copy( &new, set, sizeof(new), FALSE )) return -EFAULT;
++            if (syscall( __NR_sigaltstack, &new, NULL )) return -errno;
++            if (!syscall( __NR_sigaltstack, NULL, &ucontext->uc_stack )) ucontext->uc_stack.ss_flags &= ~SS_ONSTACK;
++            syscall( __NR_sigaltstack, &live, NULL );
++        }
++        if (oldset && !native_copy( oldset, &old, sizeof(old), TRUE )) return -EFAULT;
++        return 0;
++    }
++    __asm__ __volatile__( "movq %%rsp, %%r12\n\t"
++                          "movq %4, %%rsp\n\t"
++                          "syscall\n\t"
++                          "movq %%r12, %%rsp"
++                          : "=a" (ret)
++                          : "0" ((long)__NR_sigaltstack), "D" (set), "S" (oldset), "r" (sp)
++                          : "rcx", "r11", "r12", "memory" );
++    if (set && !syscall( __NR_sigaltstack, NULL, &ucontext->uc_stack ))
++        ucontext->uc_stack.ss_flags &= ~SS_ONSTACK;
++    return ret;
++}
++
++static ULONG_PTR native_restorer;
+ #endif
+ 
+ /**********************************************************************
+@@ -2858,15 +3078,58 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+         RIP_sig(ucontext) -= 2;  /* retry the syscall */
+         return;
+     }
+-    if (hack_native_syscalls && (RIP_sig(ucontext) >> 32) > 0x7000)
++    if (hack_native_syscalls && ((RIP_sig(ucontext) >> 32) > 0x7000 ||
++                                 !virtual_is_view_address( (char *)RIP_sig(ucontext) - 2 )))
+     {
+         struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
++        int err = errno;
+ 
+         TRACE_(seh)( "handling native syscall.\n" );
+-        if (libc_addr >= 0x700100000000)
++        if (libc_addr >= 0x700100000000 && (RIP_sig(ucontext) >> 32) > 0x7000)
+             prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000,
+                    max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000, &thread_data->syscall_dispatch );
+-        RIP_sig(ucontext) -= 2;
++        if (RAX_sig(ucontext) == __NR_rt_sigreturn)
++        {
++            RIP_sig(ucontext) = native_restorer;
++            thread_data->syscall_dispatch = 1;
++            errno = err;
++            return;
++        }
++        if (RAX_sig(ucontext) == __NR_rt_sigprocmask || RAX_sig(ucontext) == __NR_sigaltstack)
++        {
++            RAX_sig(ucontext) = RAX_sig(ucontext) == __NR_sigaltstack ? emulate_native_sigaltstack( ucontext )
++                                                                      : emulate_native_sigprocmask( ucontext );
++            errno = err;
++            thread_data->syscall_dispatch = 1;
++            return;
++        }
++        else if (!native_syscall_needs_frame( ucontext ))
++        {
++            int tries = 0;
++            BOOL masked;
++            sigset_t mask;
++            long ret;
++
++            while (!(masked = !pthread_sigmask( SIG_SETMASK, &ucontext->uc_sigmask, &mask )) && ++tries < 64);
++            if (!masked)
++            {
++                native_syscall_retry( ucontext );
++                errno = err;
++                return;
++            }
++            if (RAX_sig(ucontext) == __NR_vfork)
++                ret = syscall( __NR_clone, CLONE_VFORK | SIGCHLD, 0, NULL, NULL, 0 );
++            else
++                ret = syscall( RAX_sig(ucontext), RDI_sig(ucontext), RSI_sig(ucontext), RDX_sig(ucontext),
++                               R10_sig(ucontext), R8_sig(ucontext), R9_sig(ucontext) );
++            RAX_sig(ucontext) = ret == -1 ? -errno : ret;
++            for (tries = 0; tries < 64 && pthread_sigmask( SIG_SETMASK, &mask, NULL ); tries++);
++            errno = err;
++            thread_data->syscall_dispatch = 1;
++            return;
++        }
++        native_syscall_retry( ucontext );
++        errno = err;
+         return;
+     }
+ 
+@@ -3165,6 +3428,7 @@ void signal_init_process(void)
+         }
+         else
+         {
++            native_restorer = (ULONG_PTR)act.sa_restorer;
+             /* We don't unset the env since child processes also need to inherit the same syscall hack */
+             use_eos_syscall_hack = (env = getenv("PROTON_SYSCALL_HACK")) && !strcmp(env, "1");
+             if (use_eos_syscall_hack) ERR_(seh)("Using EAC bootstrapper (EOS) syscall workaround!\n");
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 19374cb..f0405af 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -331,6 +331,7 @@ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
+ extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
+ extern ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags );
+ extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
++extern BOOL virtual_is_view_address( const void *addr );
+ extern void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec );
+ extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
+ extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 78fd26a..9196ce6 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5213,6 +5213,21 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
+ }
+ 
+ 
++/***********************************************************************
++ *           virtual_is_view_address
++ */
++BOOL virtual_is_view_address( const void *addr )
++{
++    BOOL ret;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    ret = find_view( addr, 0 ) != NULL;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           virtual_check_buffer_for_read
+  *
+-- 
+2.43.0

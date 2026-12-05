@@ -198,17 +198,20 @@ diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
 index 8e5070998de..42d62642396 100644
 --- a/dlls/ntdll/unix/thread.c
 +++ b/dlls/ntdll/unix/thread.c
-@@ -1137,7 +1137,8 @@ static void start_thread( TEB *teb )
+@@ -1137,7 +1137,11 @@ static void start_thread( TEB *teb )
      struct ntdll_thread_data *thread_data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
      BOOL suspend;
  
 -    thread_data->syscall_table = KeServiceDescriptorTable;
++#ifdef __aarch64__
 +    if (is_arm64ec()) ntdll_arm64ec_sync_syscall_dispatch( teb );
-+    else thread_data->syscall_table = KeServiceDescriptorTable;
++    else
++#endif
++    thread_data->syscall_table = KeServiceDescriptorTable;
      thread_data->syscall_trace = TRACE_ON(syscall);
      thread_data->pthread_id = pthread_self();
      pthread_setspecific( teb_key, teb );
-@@ -1271,6 +1272,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
+@@ -1271,6 +1275,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
          cpu_area->EmulatorStackBase  = (ULONG_PTR)stack.StackBase;
          cpu_area->EmulatorStackLimit = (ULONG_PTR)stack.StackLimit + page_size;
          teb->ChpeV2CpuAreaInfo = cpu_area;

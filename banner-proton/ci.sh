@@ -64,7 +64,7 @@ cmake_() {
     echo "make goals: $*"
     echo "stamps kept as old: $(( ${#olds[@]} / 2 ))"
     # shellcheck disable=SC2086
-    $docker_base make -j"$(nproc)" -f Makefile CONTAINER=1 $mflags "${olds[@]}" "$@"
+    $docker_base make -j"$(nproc)" -f Makefile CONTAINER=1 $mflags ${WITHOUT_NVIDIA_LIBS:+WITHOUT_NVIDIA_LIBS="$WITHOUT_NVIDIA_LIBS"} "${olds[@]}" "$@"
 }
 
 # Pack the build directory, minus build trees and minus what was restored from other groups.
