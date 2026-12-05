@@ -435,12 +435,14 @@ jobs:
         run: |
           NAME="${{ needs.meta.outputs.build_name }}"
           mkdir old
-          gh release download "${{ inputs.compare_with }}" -R "$GITHUB_REPOSITORY" -p '*.tar.gz' -D old
+          gh release download "${{ inputs.compare_with }}" -R "$GITHUB_REPOSITORY" -p '*-aarch64.tar.gz' -D old
+          set -- old/*-aarch64.tar.gz
+          [ $# -eq 1 ] && [ -f "$1" ] || { echo "::error::${{ inputs.compare_with }} must hold exactly one aarch64 archive"; exit 1; }
           ls -l old new
-          python3 banner-proton/compare-tarballs.py old/*.tar.gz new/$NAME.tar.gz
+          python3 banner-proton/compare-tarballs.py "$1" new/$NAME.tar.gz
           # ntdll.so must export exactly what the release it is compared with exports.
           mkdir o
-          tar -C o -xzf old/*.tar.gz --wildcards '*/aarch64-unix/ntdll.so'
+          tar -C o -xzf "$1" --wildcards '*/aarch64-unix/ntdll.so'
           exports() { nm -D --defined-only "$1" | awk '{print $NF}' | LC_ALL=C sort -u; }
           exports "$(find o -name ntdll.so)" > old-exports.txt
           exports "$(find x -name ntdll.so)" > new-exports.txt
