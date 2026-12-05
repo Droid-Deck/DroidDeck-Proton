@@ -18,8 +18,9 @@ let the next NT syscall of a thread sharing that selector, such as the
 PE thread whose host thread made the call, run as a Linux syscall. The
 syscall runs with the caller's signal mask, so a blocking call can still
 be suspended; setting that mask is retried when a tracer cancels it, and
-if it still cannot be set the syscall is retried from the caller's frame
-instead. rt_sigprocmask is applied to the saved mask that sigreturn
+if it still cannot be set the syscall runs from the same kind of stub on
+the caller's frame described below, so it too returns with the selector
+at block. rt_sigprocmask is applied to the saved mask that sigreturn
 restores, without SIGSYS, since a blocked SIGSYS from the next trapped
 syscall would kill the process, and sigaltstack runs on the caller's
 stack and is copied to the saved stack that sigreturn restores, even
@@ -46,13 +47,13 @@ stub takes it from the thread's TEB instead. No range is derived from
 the trapping address, so no armed range covers a Wine view. On 47-bit
 hosts the range is unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c | 260 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/signal_x86_64.c | 285 +++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |   1 +
  dlls/ntdll/unix/virtual.c       |  15 ++
- 3 files changed, 273 insertions(+), 3 deletions(-)
+ 3 files changed, 298 insertions(+), 3 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..ab7101b 100644
+index 36be4ee..bb7714a 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -76,7 +77,7 @@ index 36be4ee..ab7101b 100644
      DWORD                 fs;            /* 0338 WOW TEB selector */
      DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
      char                  syscall_dispatch; /* 0340 */
-+    ULONG_PTR             clone_return;
++    ULONG_PTR             syscall_return;
  };
  
  C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -84,11 +85,11 @@ index 36be4ee..ab7101b 100644
  C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, fs ) == 0x338 );
  C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, mxcsr ) == 0x33c );
  C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, syscall_dispatch ) == 0x340 );
-+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, clone_return ) == 0x348 );
++C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, syscall_return ) == 0x348 );
  
  static inline struct amd64_thread_data *amd64_thread_data(void)
  {
-@@ -2834,6 +2839,212 @@ static BOOL use_eos_syscall_hack;
+@@ -2834,6 +2839,237 @@ static BOOL use_eos_syscall_hack;
  static BOOL use_nascar25_hack;
  #ifdef __linux__
  static uintptr_t libc_addr, libc_size;
@@ -143,15 +144,21 @@ index 36be4ee..ab7101b 100644
 +    return FALSE;
 +}
 +
-+extern void native_clone_same_stack(void);
-+__ASM_GLOBAL_FUNC( native_clone_same_stack,
++extern void native_syscall_stack(void);
++__ASM_GLOBAL_FUNC( native_syscall_stack,
 +                   "syscall\n\t"
-+                   "movq %rax,%rcx\n\t"
-+                   "jrcxz 1f\n\t"
 +                   "movq %gs:0x30,%rcx\n\t"
-+                   "movb $1,0x340(%rcx)\n"
-+                   "1:\tmovq (%rsp),%rcx\n\t"
++                   "movb $1,0x340(%rcx)\n\t"
++                   "movq (%rsp),%rcx\n\t"
 +                   "leaq 136(%rsp),%rsp\n\t"
++                   "jmpq *%rcx" )
++
++extern void native_syscall_teb(void);
++__ASM_GLOBAL_FUNC( native_syscall_teb,
++                   "syscall\n\t"
++                   "movq %gs:0x30,%rcx\n\t"
++                   "movb $1,0x340(%rcx)\n\t"
++                   "movq 0x348(%rcx),%rcx\n\t"
 +                   "jmpq *%rcx" )
 +
 +extern void native_clone_new_stack(void);
@@ -170,52 +177,71 @@ index 36be4ee..ab7101b 100644
 +extern void native_clone_same_teb(void);
 +__ASM_GLOBAL_FUNC( native_clone_same_teb,
 +                   "syscall\n\t"
++                   "movq %rax,%rcx\n\t"
++                   "jrcxz 1f\n\t"
 +                   "movq %gs:0x30,%rcx\n\t"
-+                   "testq %rax,%rax\n\t"
-+                   "jz 1f\n\t"
-+                   "movb $1,0x340(%rcx)\n"
-+                   "1:\tjmpq *0x348(%rcx)" )
++                   "movb $1,0x340(%rcx)\n\t"
++                   "movq 0x348(%rcx),%rcx\n\t"
++                   "jmpq *%rcx\n"
++                   "1:\tmovq %gs:0x30,%rcx\n\t"
++                   "movq 0x348(%rcx),%rcx\n\t"
++                   "jmpq *%rcx" )
 +
 +extern void native_clone_new_teb(void);
 +__ASM_GLOBAL_FUNC( native_clone_new_teb,
 +                   "syscall\n\t"
-+                   "testq %rax,%rax\n\t"
-+                   "jz 1f\n\t"
++                   "movq %rax,%rcx\n\t"
++                   "jrcxz 1f\n\t"
 +                   "movq %gs:0x30,%rcx\n\t"
 +                   "movb $1,0x340(%rcx)\n\t"
-+                   "jmpq *0x348(%rcx)\n"
++                   "movq 0x348(%rcx),%rcx\n\t"
++                   "jmpq *%rcx\n"
 +                   "1:\tmovq -8(%rsp),%rcx\n\t"
 +                   "jmpq *%rcx" )
 +
-+static BOOL native_clone_retry( ucontext_t *ucontext )
++static void native_syscall_retry( ucontext_t *ucontext )
 +{
-+    ULONG64 ret = RIP_sig(ucontext), top = 0, args[8];
++    struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
++    ULONG64 ret = RIP_sig(ucontext), top = 0, flags = 0, args[8];
 +    ULONG_PTR rsp = RSP_sig(ucontext) - 136;
 +
 +    switch (RAX_sig(ucontext))
 +    {
 +    case __NR_clone:
++        flags = RDI_sig(ucontext);
 +        top = RSI_sig(ucontext);
 +        break;
 +#ifdef __NR_clone3
 +    case __NR_clone3:
-+        if (native_copy( args, (const void *)RDI_sig(ucontext), sizeof(args), FALSE ) && args[5])
-+            top = args[5] + args[6];
++        if (native_copy( args, (const void *)RDI_sig(ucontext), sizeof(args), FALSE ))
++        {
++            flags = args[0];
++            if (args[5]) top = args[5] + args[6];
++        }
 +        break;
 +#endif
-+    default:
-+        return FALSE;
++    case __NR_vfork:
++        flags = CLONE_VM;
++        break;
 +    }
-+    if (top) native_copy( (void *)(ULONG_PTR)(top - sizeof(ret)), &ret, sizeof(ret), TRUE );
-+    if (!native_copy( (void *)rsp, &ret, sizeof(ret), TRUE ))
++    thread_data->syscall_return = ret;
++    if (top)
 +    {
-+        ((struct amd64_thread_data *)&get_current_teb()->GdiTebBatch)->clone_return = ret;
-+        RIP_sig(ucontext) = top ? (ULONG_PTR)native_clone_new_teb : (ULONG_PTR)native_clone_same_teb;
-+        return TRUE;
++        native_copy( (void *)(ULONG_PTR)(top - sizeof(ret)), &ret, sizeof(ret), TRUE );
++        if (native_copy( (void *)rsp, &ret, sizeof(ret), TRUE ))
++        {
++            RSP_sig(ucontext) = rsp;
++            RIP_sig(ucontext) = (ULONG_PTR)native_clone_new_stack;
++        }
++        else RIP_sig(ucontext) = (ULONG_PTR)native_clone_new_teb;
 +    }
-+    RSP_sig(ucontext) = rsp;
-+    RIP_sig(ucontext) = top ? (ULONG_PTR)native_clone_new_stack : (ULONG_PTR)native_clone_same_stack;
-+    return TRUE;
++    else if (flags & CLONE_VM) RIP_sig(ucontext) = (ULONG_PTR)native_clone_same_teb;
++    else if (native_copy( (void *)rsp, &ret, sizeof(ret), TRUE ))
++    {
++        RSP_sig(ucontext) = rsp;
++        RIP_sig(ucontext) = (ULONG_PTR)native_syscall_stack;
++    }
++    else RIP_sig(ucontext) = (ULONG_PTR)native_syscall_teb;
 +}
 +
 +static long emulate_native_sigprocmask( ucontext_t *ucontext )
@@ -301,7 +327,7 @@ index 36be4ee..ab7101b 100644
  #endif
  
  /**********************************************************************
-@@ -2858,15 +3069,58 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,15 +3094,58 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
@@ -343,8 +369,8 @@ index 36be4ee..ab7101b 100644
 +            while (!(masked = !pthread_sigmask( SIG_SETMASK, &ucontext->uc_sigmask, &mask )) && ++tries < 64);
 +            if (!masked)
 +            {
++                native_syscall_retry( ucontext );
 +                errno = err;
-+                RIP_sig(ucontext) -= 2;
 +                return;
 +            }
 +            if (RAX_sig(ucontext) == __NR_vfork)
@@ -358,7 +384,7 @@ index 36be4ee..ab7101b 100644
 +            thread_data->syscall_dispatch = 1;
 +            return;
 +        }
-+        if (!native_clone_retry( ucontext )) RIP_sig(ucontext) -= 2;
++        native_syscall_retry( ucontext );
 +        errno = err;
          return;
      }
