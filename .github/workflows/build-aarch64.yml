@@ -305,6 +305,7 @@ jobs:
           has dlls/ntdll/unix/signal_x86_64.c "if (!native_clone_flags_valid( RDI_sig(ucontext) )) return FALSE;"
           has dlls/ntdll/unix/signal_x86_64.c "if (!native_clone_retry( ucontext )) RIP_sig(ucontext) -= 2;"
           has dlls/ntdll/unix/signal_x86_64.c "if (top) native_copy( (void *)(ULONG_PTR)(top - sizeof(ret)), &ret, sizeof(ret), TRUE );"
+          has dlls/ntdll/unix/signal_x86_64.c "RIP_sig(ucontext) = top ? (ULONG_PTR)native_clone_new_teb : (ULONG_PTR)native_clone_same_teb;"
           has dlls/ntdll/unix/virtual.c "BOOL virtual_is_view_address( const void *addr )"
           exit $fail
 
