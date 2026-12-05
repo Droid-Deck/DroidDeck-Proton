@@ -113,8 +113,9 @@ jobs:
           git -C wine log -1 --format='wine: %H %s'
           echo "group key: $GROUP_KEY"
           name="${{ inputs.build_name }}"
+          git tag --points-at HEAD | while read -r other; do git tag -d "$other"; done
           git tag -f "$name" HEAD
-          git describe --tags
+          test "$(git describe --tags)" = "$name"
 
       - name: Prepare sources (GE protonprep without its wine section)
         run: |
