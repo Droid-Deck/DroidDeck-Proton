@@ -39,7 +39,7 @@ Wine source: [`The412Banner/proton-wine`](https://github.com/The412Banner/proton
 _Formerly Banner-Proton; releases up to 11-7.2 used the old name._
 
 <details>
-<summary><b>Pins (11-14.2)</b></summary>
+<summary><b>Pins (11-14.3)</b></summary>
 
 | Component | Commit |
 |---|---|
@@ -63,6 +63,19 @@ which FEX does itself now (partial instruction fault decoding, FEX `b65c96b7` an
 `0013` are re-placed on the new FEX code; the NuGet onnxruntime workaround for piper (#37) is gone because
 GE-Proton11-14 builds piper-phonemize itself. Not taken from GE-Proton11-14 for now: d8vk and D7VK as the default for
 D3D8 and 32-bit ddraw games; `PROTON_DXVK_D3D8=1` and `PROTON_USE_D7VK=1` turn them on, as in 11-12.
+
+11-14.3 is 11-14.2 plus an x86_64 build and the Wine fixes it needs (PR #51, PR #52). Each release now carries
+`DroidDeck-Proton-<version>-x86_64.tar.gz` next to the ARM64 archive, built from the same commit, for programs whose
+anti-cheat only runs in an x86-64 Wine. Five patches in `patches/wine-hotfixes/pending/` make that Wine work on hosts
+with a 39-bit user address space: `ntdll-fixed-allocations-above-host-address-limit.patch` lets a fixed allocation above
+the host limit succeed when the host can map it; `ntdll-treat-syscalls-from-host-code-as-native.patch` and
+`ntdll-keep-libc-in-native-syscall-dispatch-range.patch` keep Linux syscalls from host libraries below
+`0x700000000000` out of the NT syscall dispatcher; `ntdll-retry-blocking-signals-dropped-by-a-tracer.patch` retries a
+`rt_sigprocmask` call once when a tracer dropped it, so one dropped call no longer leaves the thread restoring an
+uninitialised signal mask; and
+`ntdll-map-pe-header-from-file-under-emulation.patch` maps the header of a sectioned image from its file off aarch64
+hosts, as upstream Wine does. The ARM64 build takes the same patch set; the syscall dispatch and header patches only
+change x86-64 code.
 
 11-14.2 is 11-14.1 plus two Wine fixes. `patches/wine-hotfixes/pending/services-windows-pipe-timeout.patch`: services.exe
 gives a service 30 seconds to reach `StartServiceCtrlDispatcher`, as Windows does, instead of 10, and reads
