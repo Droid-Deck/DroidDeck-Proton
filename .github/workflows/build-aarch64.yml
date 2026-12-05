@@ -452,6 +452,9 @@ jobs:
     needs: [meta, assemble, verify, protocol]
     if: "!cancelled() && needs.verify.result == 'success' && needs.protocol.result == 'success' && inputs.publish && github.ref == 'refs/heads/main'"
     runs-on: ubuntu-24.04-arm
+    concurrency:
+      group: release-${{ needs.meta.outputs.version }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
