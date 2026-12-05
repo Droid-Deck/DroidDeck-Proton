@@ -47,13 +47,13 @@ stub takes it from the thread's TEB instead. No range is derived from
 the trapping address, so no armed range covers a Wine view. On 47-bit
 hosts the range is unchanged.
 ---
- dlls/ntdll/unix/signal_x86_64.c | 265 +++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/signal_x86_64.c | 270 +++++++++++++++++++++++++++++++-
  dlls/ntdll/unix/unix_private.h  |   1 +
  dlls/ntdll/unix/virtual.c       |  15 ++
- 3 files changed, 278 insertions(+), 3 deletions(-)
+ 3 files changed, 283 insertions(+), 3 deletions(-)
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
-index 36be4ee..768f532 100644
+index 36be4ee..ea3a75e 100644
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
 @@ -27,6 +27,7 @@
@@ -89,7 +89,7 @@ index 36be4ee..768f532 100644
  
  static inline struct amd64_thread_data *amd64_thread_data(void)
  {
-@@ -2834,6 +2839,216 @@ static BOOL use_eos_syscall_hack;
+@@ -2834,6 +2839,221 @@ static BOOL use_eos_syscall_hack;
  static BOOL use_nascar25_hack;
  #ifdef __linux__
  static uintptr_t libc_addr, libc_size;
@@ -145,8 +145,7 @@ index 36be4ee..768f532 100644
 +extern void native_syscall_stack(void);
 +__ASM_GLOBAL_FUNC( native_syscall_stack,
 +                   "syscall\n\t"
-+                   "movq %gs:0x30,%rcx\n\t"
-+                   "movb $1,0x340(%rcx)\n\t"
++                   "movb $1,%gs:0x340\n\t"
 +                   "movq (%rsp),%rcx\n\t"
 +                   "leaq 136(%rsp),%rsp\n\t"
 +                   "jmpq *%rcx" )
@@ -154,9 +153,9 @@ index 36be4ee..768f532 100644
 +extern void native_syscall_teb(void);
 +__ASM_GLOBAL_FUNC( native_syscall_teb,
 +                   "syscall\n\t"
-+                   "movq %gs:0x30,%rcx\n\t"
-+                   "movb $1,0x340(%rcx)\n\t"
-+                   "movq 0x348(%rcx),%rcx\n\t"
++                   "movq %gs:0x348,%rcx\n\t"
++                   "movq $0,%gs:0x348\n\t"
++                   "movb $1,%gs:0x340\n\t"
 +                   "jmpq *%rcx" )
 +
 +extern void native_clone_new_stack(void);
@@ -164,8 +163,7 @@ index 36be4ee..768f532 100644
 +                   "syscall\n\t"
 +                   "movq %rax,%rcx\n\t"
 +                   "jrcxz 1f\n\t"
-+                   "movq %gs:0x30,%rcx\n\t"
-+                   "movb $1,0x340(%rcx)\n\t"
++                   "movb $1,%gs:0x340\n\t"
 +                   "movq (%rsp),%rcx\n\t"
 +                   "leaq 136(%rsp),%rsp\n\t"
 +                   "jmpq *%rcx\n"
@@ -177,12 +175,11 @@ index 36be4ee..768f532 100644
 +                   "syscall\n\t"
 +                   "movq %rax,%rcx\n\t"
 +                   "jrcxz 1f\n\t"
-+                   "movq %gs:0x30,%rcx\n\t"
-+                   "movb $1,0x340(%rcx)\n\t"
-+                   "movq 0x348(%rcx),%rcx\n\t"
++                   "movq %gs:0x348,%rcx\n\t"
++                   "movq $0,%gs:0x348\n\t"
++                   "movb $1,%gs:0x340\n\t"
 +                   "jmpq *%rcx\n"
-+                   "1:\tmovq %gs:0x30,%rcx\n\t"
-+                   "movq 0x348(%rcx),%rcx\n\t"
++                   "1:\tmovq %gs:0x348,%rcx\n\t"
 +                   "jmpq *%rcx" )
 +
 +extern void native_clone_new_teb(void);
@@ -190,9 +187,9 @@ index 36be4ee..768f532 100644
 +                   "syscall\n\t"
 +                   "movq %rax,%rcx\n\t"
 +                   "jrcxz 1f\n\t"
-+                   "movq %gs:0x30,%rcx\n\t"
-+                   "movb $1,0x340(%rcx)\n\t"
-+                   "movq 0x348(%rcx),%rcx\n\t"
++                   "movq %gs:0x348,%rcx\n\t"
++                   "movq $0,%gs:0x348\n\t"
++                   "movb $1,%gs:0x340\n\t"
 +                   "jmpq *%rcx\n"
 +                   "1:\tmovq -8(%rsp),%rcx\n\t"
 +                   "jmpq *%rcx" )
@@ -222,7 +219,6 @@ index 36be4ee..768f532 100644
 +        flags = CLONE_VM;
 +        break;
 +    }
-+    thread_data->syscall_return = ret;
 +    if (top)
 +    {
 +        native_copy( (void *)(ULONG_PTR)(top - sizeof(ret)), &ret, sizeof(ret), TRUE );
@@ -230,15 +226,24 @@ index 36be4ee..768f532 100644
 +        {
 +            RSP_sig(ucontext) = rsp;
 +            RIP_sig(ucontext) = (ULONG_PTR)native_clone_new_stack;
++            return;
 +        }
-+        else RIP_sig(ucontext) = (ULONG_PTR)native_clone_new_teb;
 +    }
-+    else if (flags & CLONE_VM) RIP_sig(ucontext) = (ULONG_PTR)native_clone_same_teb;
-+    else if (native_copy( (void *)rsp, &ret, sizeof(ret), TRUE ))
++    else if (!(flags & CLONE_VM) && native_copy( (void *)rsp, &ret, sizeof(ret), TRUE ))
 +    {
 +        RSP_sig(ucontext) = rsp;
 +        RIP_sig(ucontext) = (ULONG_PTR)native_syscall_stack;
++        return;
 +    }
++    if (thread_data->syscall_return)
++    {
++        RAX_sig(ucontext) = -EFAULT;
++        thread_data->syscall_dispatch = 1;
++        return;
++    }
++    thread_data->syscall_return = ret;
++    if (top) RIP_sig(ucontext) = (ULONG_PTR)native_clone_new_teb;
++    else if (flags & CLONE_VM) RIP_sig(ucontext) = (ULONG_PTR)native_clone_same_teb;
 +    else RIP_sig(ucontext) = (ULONG_PTR)native_syscall_teb;
 +}
 +
@@ -306,7 +311,7 @@ index 36be4ee..768f532 100644
  #endif
  
  /**********************************************************************
-@@ -2858,15 +3073,58 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -2858,15 +3078,58 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          RIP_sig(ucontext) -= 2;  /* retry the syscall */
          return;
      }
@@ -368,7 +373,7 @@ index 36be4ee..768f532 100644
          return;
      }
  
-@@ -3165,6 +3423,7 @@ void signal_init_process(void)
+@@ -3165,6 +3428,7 @@ void signal_init_process(void)
          }
          else
          {
