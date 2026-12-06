@@ -64,6 +64,13 @@ which FEX does itself now (partial instruction fault decoding, FEX `b65c96b7` an
 GE-Proton11-14 builds piper-phonemize itself. Not taken from GE-Proton11-14 for now: d8vk and D7VK as the default for
 D3D8 and 32-bit ddraw games; `PROTON_DXVK_D3D8=1` and `PROTON_USE_D7VK=1` turn them on, as in 11-12.
 
+`patches/wine-hotfixes/pending/ntdll-share-large-image-pages.patch`: every private PE section was read into anonymous
+memory in every process, so several processes loading the same large DLL each kept their own copy, which can only be
+swapped, until the system ran out of memory and killed the program. Images of 8 MiB or more are now copied once into a
+page-aligned cache file in the server directory and mapped copy-on-write from it, so clean pages are shared between
+processes and can be dropped instead of swapped. When adding execute permission fails on written file pages, only those
+pages move to anonymous memory.
+
 11-14.4 is 11-14.2 plus an x86_64 build and the Wine fixes it needs (PR #51, PR #52). 11-14.3 was only ever a
 prerelease of the ARM64 archive. Each release now carries
 `DroidDeck-Proton-<version>-x86_64.tar.gz` next to the ARM64 archive, built from the same commit, for programs whose

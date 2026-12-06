@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sun, 6 Dec 2026 17:49:38 -0500
+Subject: [PATCH] ntdll: Share large PE image pages between processes.
+
+Every private section of every PE image is read into anonymous memory so
+text sections can later become executable on strict W^X kernels and on
+noexec filesystems. Each process then holds its own copy of every DLL,
+and those copies can only go to swap. Several processes loading the same
+large DLL (a browser engine, for example) multiply that cost until the
+system runs out of memory and kills the program.
+
+Images of 8 MiB or more are now copied once into a page-aligned cache
+file in the server directory, laid out at their virtual addresses, and
+their private sections are mapped copy-on-write from that file. Clean
+pages are shared by every process and can be dropped and read back
+instead of being swapped. The cache is keyed by the file identity and is
+rebuilt when the file changes; older copies for the same path are
+removed.
+
+When adding execute permission fails with EACCES, which happens on a
+file mapping that has written pages, only the failing pages are moved
+to anonymous memory and the protection is applied again, so relocated
+text keeps working.
+---
+ dlls/ntdll/unix/server.c       |   2 +-
+ dlls/ntdll/unix/unix_private.h |   1 +
+ dlls/ntdll/unix/virtual.c      | 195 ++++++++++++++++++++++++++++++---
+ dlls/ntdll/unix/virtual.c.orig |  21 +++-
+ 4 files changed, 204 insertions(+), 15 deletions(-)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index a088f23cdb..d142804660 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -116,7 +116,7 @@ WINE_DECLARE_DEBUG_CHANNEL(ftrace);
+ #define SOCKETNAME "socket"        /* name of the socket file */
+ #define LOCKNAME   "lock"          /* name of the lock file */
+ 
+-static const char *server_dir;
++const char *server_dir;
+ 
+ unsigned int supported_machines_count = 0;
+ USHORT supported_machines[8] = { 0 };
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 01e561440b..135891adf2 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -185,6 +185,7 @@ extern const char *home_dir;
+ extern const char *data_dir;
+ extern const char *build_dir;
+ extern const char *config_dir;
++extern const char *server_dir;
+ extern const char *wineloader;
+ extern const char *user_name;
+ extern const char **dll_paths;
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b20cd8ee26..39e8fbe145 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -66,6 +66,7 @@
+ #endif
+ #include <unistd.h>
+ #include <dlfcn.h>
++#include <dirent.h>
+ #ifdef HAVE_VALGRIND_VALGRIND_H
+ # include <valgrind/valgrind.h>
+ #endif
+@@ -2024,6 +2025,43 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
+ }
+ 
+ 
++static int mprotect_or_copy( char *base, size_t size, int unix_prot )
++{
++    size_t half;
++    char *copy;
++
++    if (!mprotect( base, size, unix_prot )) return 0;
++    if (errno != EACCES || !(unix_prot & PROT_EXEC)) return -1;
++    if (size > host_page_size)
++    {
++        half = (size / 2) & ~host_page_mask;
++        if (!half) half = host_page_size;
++        if (mprotect_or_copy( base, half, unix_prot )) return -1;
++        return mprotect_or_copy( base + half, size - half, unix_prot );
++    }
++#ifdef MREMAP_FIXED
++    copy = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    if (copy == MAP_FAILED) return -1;
++    if (mprotect( base, size, PROT_READ | (unix_prot & PROT_WRITE) ))
++    {
++        munmap( copy, size );
++        return -1;
++    }
++    memcpy( copy, base, size );
++    if (mprotect( copy, size, unix_prot ) ||
++        mremap( copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) == MAP_FAILED)
++    {
++        munmap( copy, size );
++        return -1;
++    }
++    TRACE( "moved %p-%p to anonymous memory for exec\n", base, base + size - 1 );
++    return 0;
++#else
++    return -1;
++#endif
++}
++
++
+ /***********************************************************************
+  *           mprotect_exec
+  *
+@@ -2034,12 +2072,12 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+     {
+         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
+-        if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
++        if (!mprotect_or_copy( base, size, unix_prot | PROT_EXEC )) return 0;
+         /* exec + write may legitimately fail, in that case fall back to write only */
+         if (!(unix_prot & PROT_WRITE)) return -1;
+     }
+ 
+-    return mprotect( base, size, unix_prot );
++    return mprotect_or_copy( base, size, unix_prot );
+ }
+ 
+ 
+@@ -3292,6 +3330,127 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
+ 
+ #endif  /* __aarch64__ */
+ 
++#define IMAGE_CACHE_MIN_SIZE (8 << 20)
++
++static void get_section_file_range( const IMAGE_SECTION_HEADER *sec, SIZE_T align_mask,
++                                    SIZE_T *map_size, SIZE_T *file_start, SIZE_T *file_size )
++{
++    static const SIZE_T sector_align = 0x1ff;
++
++    if (!sec->Misc.VirtualSize) *map_size = ROUND_SIZE( 0, sec->SizeOfRawData, align_mask );
++    else *map_size = ROUND_SIZE( 0, sec->Misc.VirtualSize, align_mask );
++    *file_start = sec->PointerToRawData & ~sector_align;
++    *file_size = ROUND_SIZE( sec->PointerToRawData, sec->SizeOfRawData, sector_align );
++    if (*file_size > *map_size) *file_size = *map_size;
++}
++
++static BOOL is_shared_writable_section( const IMAGE_SECTION_HEADER *sec )
++{
++    return (sec->Characteristics & IMAGE_SCN_MEM_SHARED) && (sec->Characteristics & IMAGE_SCN_MEM_WRITE);
++}
++
++static BOOL copy_file_data( int dst, off_t dst_pos, int src, off_t src_pos, size_t size,
++                            char *buffer, size_t buffer_size )
++{
++    ssize_t ret;
++
++    while (size)
++    {
++        ret = pread( src, buffer, min( size, buffer_size ), src_pos );
++        if (ret < 0 && errno == EINTR) continue;
++        if (ret < 0) return FALSE;
++        if (!ret) return TRUE;
++        if (pwrite( dst, buffer, ret, dst_pos ) != ret) return FALSE;
++        size -= ret;
++        src_pos += ret;
++        dst_pos += ret;
++    }
++    return TRUE;
++}
++
++static void remove_stale_image_cache( const char *dir, const char *prefix, const char *keep )
++{
++    struct dirent *de;
++    size_t len = strlen( prefix );
++    DIR *d;
++
++    if (!(d = opendir( dir ))) return;
++    while ((de = readdir( d )))
++    {
++        if (strncmp( de->d_name, prefix, len ) || !strcmp( de->d_name, keep )) continue;
++        if (strlen( de->d_name ) > 4 && !strcmp( de->d_name + strlen( de->d_name ) - 4, ".tmp" )) continue;
++        unlinkat( dirfd( d ), de->d_name, 0 );
++    }
++    closedir( d );
++}
++
++static int open_image_cache( const UNICODE_STRING *nt_name, int fd, const struct stat *st,
++                             const IMAGE_SECTION_HEADER *sec, int count, SIZE_T total_size,
++                             SIZE_T align_mask )
++{
++    static const size_t buffer_size = 1 << 20;
++    unsigned int hash = 2166136261u;
++    char *dir = NULL, *path = NULL, *tmp = NULL, *buffer = NULL, prefix[16], leaf[128];
++    SIZE_T map_size, file_start, file_size;
++    int i, cache_fd = -1, tmp_fd = -1;
++    struct stat cache_st;
++
++    if (!server_dir || st->st_size < IMAGE_CACHE_MIN_SIZE) return -1;
++    for (i = 0; i < nt_name->Length / sizeof(WCHAR); i++) hash = (hash ^ nt_name->Buffer[i]) * 16777619u;
++    snprintf( prefix, sizeof(prefix), "%08x-", hash );
++    snprintf( leaf, sizeof(leaf), "%s%llx-%llx-%llx-%llx-%llx-%lx", prefix,
++              (unsigned long long)st->st_dev, (unsigned long long)st->st_ino,
++              (unsigned long long)st->st_size, (unsigned long long)st->st_mtime,
++              (unsigned long long)st->st_ctime, (unsigned long)total_size );
++    if (asprintf( &dir, "%s/images", server_dir ) == -1) dir = NULL;
++    if (!dir || asprintf( &path, "%s/%s", dir, leaf ) == -1) path = NULL;
++    if (!path || asprintf( &tmp, "%s.tmp", path ) == -1) tmp = NULL;
++    if (!tmp) goto done;
++
++    if ((cache_fd = open( path, O_RDONLY | O_CLOEXEC )) != -1)
++    {
++        if (!fstat( cache_fd, &cache_st ) && cache_st.st_size == total_size) goto done;
++        close( cache_fd );
++        cache_fd = -1;
++        goto done;
++    }
++
++    mkdir( dir, 0700 );
++    if ((tmp_fd = open( tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 )) == -1)
++    {
++        if (errno == EEXIST && !stat( tmp, &cache_st ) && time( NULL ) - cache_st.st_mtime > 300)
++            unlink( tmp );
++        goto done;
++    }
++    if (!(buffer = malloc( buffer_size )) || ftruncate( tmp_fd, total_size )) goto failed;
++    for (i = 0; i < count; i++)
++    {
++        if (!sec[i].PointerToRawData || is_shared_writable_section( &sec[i] )) continue;
++        get_section_file_range( &sec[i], align_mask, &map_size, &file_start, &file_size );
++        if (!file_size) continue;
++        if (sec[i].VirtualAddress > total_size || file_size > total_size - sec[i].VirtualAddress) goto failed;
++        if (!copy_file_data( tmp_fd, sec[i].VirtualAddress, fd, file_start, file_size, buffer, buffer_size ))
++            goto failed;
++    }
++    if (rename( tmp, path )) goto failed;
++    cache_fd = open( path, O_RDONLY | O_CLOEXEC );
++    TRACE_(module)( "created image cache %s for %s\n", path, debugstr_us(nt_name) );
++    remove_stale_image_cache( dir, prefix, leaf );
++    goto done;
++
++failed:
++    WARN_(module)( "cannot create image cache for %s\n", debugstr_us(nt_name) );
++    unlink( tmp );
++done:
++    if (tmp_fd != -1) close( tmp_fd );
++    free( buffer );
++    free( tmp );
++    free( path );
++    free( dir );
++    return cache_fd;
++}
++
++
+ /***********************************************************************
+  *           get_data_dir
+  */
+@@ -3565,7 +3724,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     IMAGE_SECTION_HEADER *sections = NULL, *sec;
+     IMAGE_DATA_DIRECTORY *imports, *dir;
+     NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
+-    int i;
++    int i, cache_fd = -1;
+     off_t pos;
+     struct stat st;
+     char *header_end;
+@@ -3636,20 +3795,17 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+ 
+     /* map all the sections */
+ 
++    if (force_anon)
++        cache_fd = open_image_cache( nt_name, fd, &st, sec, nt->FileHeader.NumberOfSections,
++                                     total_size, align_mask );
++
+     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
+     {
+         static const SIZE_T sector_align = 0x1ff;
+         SIZE_T map_size, file_start, file_size, end;
+ 
+-        if (!sec[i].Misc.VirtualSize)
+-            map_size = ROUND_SIZE( 0, sec[i].SizeOfRawData, align_mask );
+-        else
+-            map_size = ROUND_SIZE( 0, sec[i].Misc.VirtualSize, align_mask );
+-
+         /* file positions are rounded to sector boundaries regardless of OptionalHeader.FileAlignment */
+-        file_start = sec[i].PointerToRawData & ~sector_align;
+-        file_size = ROUND_SIZE( sec[i].PointerToRawData, sec[i].SizeOfRawData, sector_align );
+-        if (file_size > map_size) file_size = map_size;
++        get_section_file_range( &sec[i], align_mask, &map_size, &file_start, &file_size );
+ 
+         /* a few sanity checks */
+         end = sec[i].VirtualAddress + ROUND_SIZE( sec[i].VirtualAddress, map_size, align_mask );
+@@ -3660,8 +3816,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+             goto done;
+         }
+ 
+-        if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
+-            (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
++        if (is_shared_writable_section( &sec[i] ))
+         {
+             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
+                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+@@ -3703,6 +3858,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+          *       fall back to read(), so we don't need to check anything here.
+          */
+         end = file_start + file_size;
++        if (sec[i].PointerToRawData < st.st_size &&
++            end <= ((st.st_size + sector_align) & ~sector_align) &&
++            end >= file_start && cache_fd != -1)
++        {
++            end = min( ROUND_SIZE( 0, file_size, align_mask ), map_size );
++            if (map_file_into_view( view, cache_fd, sec[i].VirtualAddress, end, sec[i].VirtualAddress,
++                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
++                                    FALSE, FALSE ) == STATUS_SUCCESS)
++                continue;
++            ERR_(module)( "Could not map %s section %.8s from the image cache\n",
++                          debugstr_us(nt_name), sec[i].Name );
++            goto done;
++        }
+         if (sec[i].PointerToRawData >= st.st_size ||
+             end > ((st.st_size + sector_align) & ~sector_align) ||
+             end < file_start ||
+@@ -3806,6 +3974,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     status = STATUS_SUCCESS;
+ 
+ done:
++    if (cache_fd != -1) close( cache_fd );
+     free( sections );
+     return status;
+ }
+diff --git a/dlls/ntdll/unix/virtual.c.orig b/dlls/ntdll/unix/virtual.c.orig
+index 1c61bde116..b20cd8ee26 100644
+--- a/dlls/ntdll/unix/virtual.c.orig
++++ b/dlls/ntdll/unix/virtual.c.orig
+@@ -3571,6 +3571,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     char *header_end;
+     char *ptr = view->base;
+     SIZE_T header_size, header_map_size, total_size = view->size;
++    BOOL anon_header = force_anon;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+     INT_PTR delta;
+ 
+@@ -3581,7 +3582,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     fstat( fd, &st );
+     header_size = min( image_info->header_size, st.st_size );
+     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
+-    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable, force_anon )))
++#ifndef __aarch64__
++    if (!(image_info->image_flags & IMAGE_FLAGS_ImageMappedFlat)) anon_header = FALSE;
++#endif
++    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable, anon_header )))
+         return status;
+ 
+     status = STATUS_INVALID_IMAGE_FORMAT;  /* generic error */
+@@ -5469,6 +5473,21 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
+ }
+ 
+ 
++/***********************************************************************
++ *           virtual_is_view_address
++ */
++BOOL virtual_is_view_address( const void *addr )
++{
++    BOOL ret;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    ret = find_view( addr, 0 ) != NULL;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           virtual_check_buffer_for_read
+  *
+-- 
+2.43.0
+
