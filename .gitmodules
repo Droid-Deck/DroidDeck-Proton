@@ -139,7 +139,7 @@
 	url = https://github.com/GameTechDev/dxvk-igdext
 [submodule "sbc"]
 	path = sbc
-	url = https://git.kernel.org/pub/scm/bluetooth/sbc.git
+	url = https://kernel.googlesource.com/pub/scm/bluetooth/sbc
 [submodule "piper-phonemize"]
 	path = piper-phonemize
 	url = https://github.com/shaunren/piper-phonemize
