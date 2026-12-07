@@ -11,8 +11,11 @@ large DLL (a browser engine, for example) multiply that cost until the
 system runs out of memory and kills the program.
 
 Images of 8 MiB or more are now copied once into a page-aligned cache
-file in the prefix (.image-cache), laid out at their virtual addresses,
-and their private sections are mapped copy-on-write from that file.
+file in the prefix (.image-cache), one page apart so that the kernel
+keeps every section in its own mapping, and their private sections are
+mapped copy-on-write from that file. Relocations then only make the
+sections they touch private; a text section without relocations stays
+a clean file mapping and can become executable without a copy.
 Clean pages are shared by every process and can be dropped and read
 back instead of being swapped, and the cache survives between sessions.
 It is keyed by the file identity and rebuilt when the file changes;
@@ -24,11 +27,11 @@ file mapping that has written pages, only the failing pages are moved
 to anonymous memory and the protection is applied again, so relocated
 text keeps working.
 ---
- dlls/ntdll/unix/virtual.c | 205 +++++++++++++++++++++++++++++++++++---
- 1 file changed, 192 insertions(+), 13 deletions(-)
+ dlls/ntdll/unix/virtual.c | 211 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 198 insertions(+), 13 deletions(-)
 
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index b20cd8ee26..14471f2ac3 100644
+index b20cd8ee26..57951e399c 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -66,6 +66,7 @@
@@ -98,11 +101,16 @@ index b20cd8ee26..14471f2ac3 100644
  }
  
  
-@@ -3292,6 +3330,137 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
+@@ -3292,6 +3330,143 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
  
  #endif  /* __aarch64__ */
  
 +#define IMAGE_CACHE_MIN_SIZE (8 << 20)
++
++static off_t image_cache_offset( const IMAGE_SECTION_HEADER *sec, int index )
++{
++    return sec->VirtualAddress + (off_t)(index + 1) * host_page_size;
++}
 +
 +static void get_section_file_range( const IMAGE_SECTION_HEADER *sec, SIZE_T align_mask,
 +                                    SIZE_T *map_size, SIZE_T *file_start, SIZE_T *file_size )
@@ -166,14 +174,15 @@ index b20cd8ee26..14471f2ac3 100644
 +    SIZE_T map_size, file_start, file_size;
 +    int i, cache_fd = -1, tmp_fd = -1;
 +    struct stat cache_st;
++    off_t cache_size = total_size + (off_t)(count + 1) * host_page_size;
 +
 +    if (!config_dir || st->st_size < IMAGE_CACHE_MIN_SIZE) return -1;
 +    for (i = 0; i < nt_name->Length / sizeof(WCHAR); i++) hash = (hash ^ nt_name->Buffer[i]) * 16777619u;
 +    snprintf( prefix, sizeof(prefix), "%08x-", hash );
-+    snprintf( leaf, sizeof(leaf), "%s%llx-%llx-%llx-%llx-%llx-%lx", prefix,
++    snprintf( leaf, sizeof(leaf), "%s%llx-%llx-%llx-%llx-%llx-%llx", prefix,
 +              (unsigned long long)st->st_dev, (unsigned long long)st->st_ino,
 +              (unsigned long long)st->st_size, (unsigned long long)st->st_mtime,
-+              (unsigned long long)st->st_ctime, (unsigned long)total_size );
++              (unsigned long long)st->st_ctime, (unsigned long long)cache_size );
 +    if (asprintf( &dir, "%s/.image-cache", config_dir ) == -1) dir = NULL;
 +    if (!dir || asprintf( &path, "%s/%s", dir, leaf ) == -1) path = NULL;
 +    if (!path || asprintf( &tmp, "%s.tmp", path ) == -1) tmp = NULL;
@@ -181,7 +190,7 @@ index b20cd8ee26..14471f2ac3 100644
 +
 +    if ((cache_fd = open( path, O_RDONLY | O_CLOEXEC )) != -1)
 +    {
-+        if (!fstat( cache_fd, &cache_st ) && cache_st.st_size == total_size) goto done;
++        if (!fstat( cache_fd, &cache_st ) && cache_st.st_size == cache_size) goto done;
 +        close( cache_fd );
 +        cache_fd = -1;
 +        goto done;
@@ -194,14 +203,14 @@ index b20cd8ee26..14471f2ac3 100644
 +            unlink( tmp );
 +        goto done;
 +    }
-+    if (!(buffer = malloc( buffer_size )) || ftruncate( tmp_fd, total_size )) goto failed;
++    if (!(buffer = malloc( buffer_size )) || ftruncate( tmp_fd, cache_size )) goto failed;
 +    for (i = 0; i < count; i++)
 +    {
 +        if (!sec[i].PointerToRawData || is_shared_writable_section( &sec[i] )) continue;
 +        get_section_file_range( &sec[i], align_mask, &map_size, &file_start, &file_size );
 +        if (!file_size) continue;
 +        if (sec[i].VirtualAddress > total_size || file_size > total_size - sec[i].VirtualAddress) goto failed;
-+        if (!copy_file_data( tmp_fd, sec[i].VirtualAddress, fd, file_start, file_size, buffer, buffer_size ))
++        if (!copy_file_data( tmp_fd, image_cache_offset( &sec[i], i ), fd, file_start, file_size, buffer, buffer_size ))
 +            goto failed;
 +    }
 +    if (rename( tmp, path )) goto failed;
@@ -236,7 +245,7 @@ index b20cd8ee26..14471f2ac3 100644
  /***********************************************************************
   *           get_data_dir
   */
-@@ -3565,7 +3734,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3565,7 +3740,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
      IMAGE_SECTION_HEADER *sections = NULL, *sec;
      IMAGE_DATA_DIRECTORY *imports, *dir;
      NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
@@ -245,7 +254,7 @@ index b20cd8ee26..14471f2ac3 100644
      off_t pos;
      struct stat st;
      char *header_end;
-@@ -3636,20 +3805,17 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3636,20 +3811,17 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
  
      /* map all the sections */
  
@@ -271,7 +280,7 @@ index b20cd8ee26..14471f2ac3 100644
  
          /* a few sanity checks */
          end = sec[i].VirtualAddress + ROUND_SIZE( sec[i].VirtualAddress, map_size, align_mask );
-@@ -3660,8 +3826,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3660,8 +3832,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
              goto done;
          }
  
@@ -281,7 +290,7 @@ index b20cd8ee26..14471f2ac3 100644
          {
              TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
                              debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
-@@ -3703,6 +3868,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3703,6 +3874,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
           *       fall back to read(), so we don't need to check anything here.
           */
          end = file_start + file_size;
@@ -290,7 +299,7 @@ index b20cd8ee26..14471f2ac3 100644
 +            end >= file_start && cache_fd != -1)
 +        {
 +            end = min( ROUND_SIZE( 0, file_size, align_mask ), map_size );
-+            if (map_file_into_view( view, cache_fd, sec[i].VirtualAddress, end, sec[i].VirtualAddress,
++            if (map_file_into_view( view, cache_fd, sec[i].VirtualAddress, end, image_cache_offset( &sec[i], i ),
 +                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
 +                                    FALSE, FALSE ) == STATUS_SUCCESS)
 +                continue;
@@ -301,7 +310,7 @@ index b20cd8ee26..14471f2ac3 100644
          if (sec[i].PointerToRawData >= st.st_size ||
              end > ((st.st_size + sector_align) & ~sector_align) ||
              end < file_start ||
-@@ -3806,6 +3984,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3806,6 +3990,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
      status = STATUS_SUCCESS;
  
  done:
