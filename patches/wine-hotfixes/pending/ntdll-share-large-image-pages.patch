@@ -176,7 +176,7 @@ index b20cd8ee26..adb7fc9f4f 100644
 +        if (exec_copies[i].generation > generation && page >= exec_copies[i].base &&
 +            page < exec_copies[i].base + exec_copies[i].size)
 +            generation = exec_copies[i].generation;
-+    return generation;
++    return generation ? generation : exec_copy_generation;
 +}
 +
 +static int copy_for_exec( char *base, size_t size, int unix_prot )
