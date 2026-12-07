@@ -33,11 +33,11 @@ text keeps working. Only private image pages are moved. They are read-only
 while they are copied, and a fault on a moved page that the new
 protection allows is retried.
 ---
- dlls/ntdll/unix/virtual.c | 316 ++++++++++++++++++++++++++++++++++++--
- 1 file changed, 302 insertions(+), 14 deletions(-)
+ dlls/ntdll/unix/virtual.c | 347 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 333 insertions(+), 14 deletions(-)
 
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index b20cd8ee26..36d88218cb 100644
+index b20cd8ee26..b6495bd456 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -66,6 +66,7 @@
@@ -56,45 +56,69 @@ index b20cd8ee26..36d88218cb 100644
  
  /* Conversion from VPROT_* to Win32 flags */
  static const BYTE VIRTUAL_Win32Flags[16] =
-@@ -1884,6 +1886,57 @@ static void unregister_view( struct file_view *view )
+@@ -1884,6 +1886,81 @@ static void unregister_view( struct file_view *view )
  }
  
  
-+#define EXEC_COPY_SLOTS 32
++struct exec_copy
++{
++    char *start;
++    char *end;
++};
 +
-+static struct { char *start, *end; } exec_copies[EXEC_COPY_SLOTS];
-+static unsigned int exec_copy_next;
++static struct exec_copy *exec_copies;
++static size_t exec_copy_count, exec_copy_capacity;
++
++static BOOL reserve_exec_copy(void)
++{
++    size_t capacity = exec_copy_capacity ? exec_copy_capacity * 2 : host_page_size / sizeof(*exec_copies);
++    struct exec_copy *table;
++
++    if (exec_copy_count < exec_copy_capacity) return TRUE;
++    table = mmap( NULL, capacity * sizeof(*table), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    if (table == MAP_FAILED) return FALSE;
++    if (exec_copies)
++    {
++        memcpy( table, exec_copies, exec_copy_count * sizeof(*table) );
++        munmap( exec_copies, exec_copy_capacity * sizeof(*table) );
++    }
++    exec_copies = table;
++    exec_copy_capacity = capacity;
++    return TRUE;
++}
 +
 +static void note_exec_copy( char *base, size_t size )
 +{
-+    unsigned int last = (exec_copy_next + EXEC_COPY_SLOTS - 1) % EXEC_COPY_SLOTS;
++    struct file_view *view = find_view( base, size );
++    struct exec_copy *last = exec_copy_count ? &exec_copies[exec_copy_count - 1] : NULL;
 +
-+    if (exec_copies[last].end == base && exec_copies[last].start)
++    if (last && last->end == base && view && last->start >= (char *)view->base)
 +    {
-+        exec_copies[last].end = base + size;
++        last->end = base + size;
 +        return;
 +    }
-+    exec_copies[exec_copy_next].start = base;
-+    exec_copies[exec_copy_next].end = base + size;
-+    exec_copy_next = (exec_copy_next + 1) % EXEC_COPY_SLOTS;
++    exec_copies[exec_copy_count].start = base;
++    exec_copies[exec_copy_count].end = base + size;
++    exec_copy_count++;
 +}
 +
 +static void forget_exec_copies( char *base, size_t size )
 +{
-+    unsigned int i;
++    size_t i, kept = 0;
 +
-+    for (i = 0; i < EXEC_COPY_SLOTS; i++)
++    for (i = 0; i < exec_copy_count; i++)
 +    {
-+        if (exec_copies[i].start >= base + size || exec_copies[i].end <= base) continue;
-+        exec_copies[i].start = exec_copies[i].end = NULL;
++        if (exec_copies[i].start < base + size && exec_copies[i].end > base) continue;
++        exec_copies[kept++] = exec_copies[i];
 +    }
++    exec_copy_count = kept;
 +}
 +
 +static BOOL is_exec_copy( const char *page )
 +{
-+    unsigned int i;
++    size_t i;
 +
-+    for (i = 0; i < EXEC_COPY_SLOTS; i++)
++    for (i = 0; i < exec_copy_count; i++)
 +        if (page >= exec_copies[i].start && page < exec_copies[i].end) return TRUE;
 +    return FALSE;
 +}
@@ -114,7 +138,7 @@ index b20cd8ee26..36d88218cb 100644
  /***********************************************************************
   *           delete_view
   *
-@@ -1892,6 +1945,7 @@ static void unregister_view( struct file_view *view )
+@@ -1892,6 +1969,7 @@ static void unregister_view( struct file_view *view )
  static void delete_view( struct file_view *view ) /* [in] View */
  {
      if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
@@ -122,7 +146,7 @@ index b20cd8ee26..36d88218cb 100644
      set_page_vprot( view->base, view->size, 0 );
      if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
      unregister_view( view );
-@@ -2024,6 +2078,61 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
+@@ -2024,6 +2102,67 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
  }
  
  
@@ -158,6 +182,7 @@ index b20cd8ee26..36d88218cb 100644
 +        return mprotect_or_copy( base + half, size - half, unix_prot );
 +    }
 +#ifdef MREMAP_FIXED
++    if (!reserve_exec_copy()) return -1;
 +    copy = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
 +    if (copy == MAP_FAILED) return -1;
 +    if (host_mprotect( base, size, PROT_READ ))
@@ -169,7 +194,12 @@ index b20cd8ee26..36d88218cb 100644
 +    if (host_mprotect( copy, size, unix_prot ) ||
 +        mremap( copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) == MAP_FAILED)
 +    {
++        int previous = get_unix_prot( get_host_page_vprot( base ));
++
 +        munmap( copy, size );
++        if (!(previous & PROT_READ) || !keeps_host_exec( base, size ) ||
++            host_mprotect( base, size, previous | PROT_EXEC ))
++            host_mprotect( base, size, previous );
 +        return -1;
 +    }
 +    note_exec_copy( base, size );
@@ -184,7 +214,7 @@ index b20cd8ee26..36d88218cb 100644
  /***********************************************************************
   *           mprotect_exec
   *
-@@ -2031,15 +2140,18 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
+@@ -2031,15 +2170,18 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
   */
  static inline int mprotect_exec( void *base, size_t size, int unix_prot )
  {
@@ -205,7 +235,7 @@ index b20cd8ee26..36d88218cb 100644
  }
  
  
-@@ -2612,7 +2724,11 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
+@@ -2612,7 +2754,11 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
      assert( start + size <= view->size );
  
      if (vprot & VPROT_WRITE) flags |= MAP_SHARED;
@@ -218,7 +248,7 @@ index b20cd8ee26..36d88218cb 100644
      else
      {
          /* changes to the file are not guaranteed to be visible in read-only MAP_PRIVATE mappings,
-@@ -3292,6 +3408,159 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
+@@ -3292,6 +3438,159 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
  
  #endif  /* __aarch64__ */
  
@@ -378,7 +408,7 @@ index b20cd8ee26..36d88218cb 100644
  /***********************************************************************
   *           get_data_dir
   */
-@@ -3565,7 +3834,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3565,7 +3864,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
      IMAGE_SECTION_HEADER *sections = NULL, *sec;
      IMAGE_DATA_DIRECTORY *imports, *dir;
      NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
@@ -387,14 +417,15 @@ index b20cd8ee26..36d88218cb 100644
      off_t pos;
      struct stat st;
      char *header_end;
-@@ -3636,20 +3905,18 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3636,20 +3935,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
  
      /* map all the sections */
  
 +    if (force_anon)
 +        cache_fd = open_image_cache( nt_name, fd, &st, sec, nt->FileHeader.NumberOfSections,
 +                                     total_size, align_mask );
-+    if (cache_fd != -1) view->protect |= VPROT_HOST_EXEC;
++    if (cache_fd != -1 && image_info->machine != native_machine && !image_info->is_hybrid)
++        view->protect |= VPROT_HOST_EXEC;
 +
      for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
      {
@@ -414,7 +445,7 @@ index b20cd8ee26..36d88218cb 100644
  
          /* a few sanity checks */
          end = sec[i].VirtualAddress + ROUND_SIZE( sec[i].VirtualAddress, map_size, align_mask );
-@@ -3660,8 +3927,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3660,8 +3958,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
              goto done;
          }
  
@@ -424,7 +455,7 @@ index b20cd8ee26..36d88218cb 100644
          {
              TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
                              debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
-@@ -3703,6 +3969,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3703,6 +4000,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
           *       fall back to read(), so we don't need to check anything here.
           */
          end = file_start + file_size;
@@ -444,7 +475,7 @@ index b20cd8ee26..36d88218cb 100644
          if (sec[i].PointerToRawData >= st.st_size ||
              end > ((st.st_size + sector_align) & ~sector_align) ||
              end < file_start ||
-@@ -3806,6 +4085,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3806,6 +4116,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
      status = STATUS_SUCCESS;
  
  done:
@@ -452,7 +483,7 @@ index b20cd8ee26..36d88218cb 100644
      free( sections );
      return status;
  }
-@@ -5268,6 +5548,14 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+@@ -5268,6 +5579,14 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
                  ret = STATUS_SUCCESS;
          }
      }
