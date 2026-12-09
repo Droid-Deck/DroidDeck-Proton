@@ -19,6 +19,8 @@
 #include <sys/syscall.h>
 #include <pthread.h>
 
+extern char **environ;
+
 #ifndef HWCAP_ATOMICS
 #define HWCAP_ATOMICS (1UL << 8)
 #endif
@@ -1036,6 +1038,18 @@ static void put_hex(uint64_t v) {
     (void)!write(2, b, 18);
 }
 
+static int lse_env_enabled(void) {
+    /* IFUNC resolvers run during relocation, before libc environment access is
+       guaranteed. Check the initialized environment at trap time instead. */
+    for (char **entry = environ; entry && *entry; entry++) {
+        const char *p = *entry;
+        if (p[0] == 'L' && p[1] == 'S' && p[2] == 'E' && p[3] == '_' &&
+            p[4] == 'E' && p[5] == 'M' && p[6] == 'U' && p[7] == '=')
+            return p[8] == '1';
+    }
+    return 0;
+}
+
 static void on_sigill(int sig, siginfo_t *si, void *ctx) {
     /* Detect an abandoned forwarding frame on synchronous faults too: a
        siglongjmp skips forward_app_sigill's TLS cleanup. */
@@ -1059,6 +1073,20 @@ static void on_sigill(int sig, siginfo_t *si, void *ctx) {
         if (snapshot.valid && h == (void *)SIG_IGN) return;
         if (snapshot.valid && h != (void *)SIG_DFL && h != (void *)SIG_IGN) {
             forward_app_sigill(h, flags, &snapshot.mask, sig, si, ctx);
+            return;
+        }
+        struct ksa dfl = { (void *)SIG_DFL, 0, 0, 0 };
+        (void)sc(SYS_rt_sigaction, SIGILL, (long)&dfl, 0, 8, 0, 0);
+        (void)sc(SYS_tgkill, sc(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                 sc(SYS_gettid, 0, 0, 0, 0, 0, 0), SIGILL, 0, 0, 0);
+        return;
+    }
+    if (!lse_env_enabled()) {
+        /* Preserve early constructor coverage without emulating when opted out. */
+        struct app_action snapshot; select_app_action(&snapshot);
+        if (snapshot.valid && snapshot.h != (void *)SIG_DFL &&
+            snapshot.h != (void *)SIG_IGN) {
+            forward_app_sigill(snapshot.h, snapshot.f, &snapshot.mask, sig, si, ctx);
             return;
         }
         struct ksa dfl = { (void *)SIG_DFL, 0, 0, 0 };
