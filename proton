@@ -41,6 +41,8 @@ from filelock import FileLock
 from random import randrange
 from pathlib import Path
 
+from proton_lse import configure_lse_preload
+
 import protonfixes
 
 #To enable debug logging, copy "user_settings.sample.py" to "user_settings.py"
@@ -2138,6 +2140,12 @@ class Session:
             self.env["WINE_DISABLE_GAMESCOPE_MAX_SIZE_HACK"] = "1"
 
     def init_wine(self):
+        if g_proton.host_pe_arch == "aarch64-windows":
+            configure_lse_preload(
+                self.env,
+                os.path.join(g_proton.lib_dir, "wine", "aarch64-unix", "liblse_emu.so"),
+            )
+
         if "HOST_LC_ALL" in self.env and len(self.env["HOST_LC_ALL"]) > 0:
             #steam sets LC_ALL=C to help some games, but Wine requires the real value
             #in order to do path conversion between win32 and host. steam sets

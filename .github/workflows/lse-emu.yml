@@ -1,0 +1,53 @@
+name: ARM64 LSE emulator
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/lse-emu.yml'
+      - 'Makefile.in'
+      - 'proton'
+      - 'proton_lse.py'
+      - 'tools/lse-emu/**'
+  pull_request:
+    paths:
+      - '.github/workflows/lse-emu.yml'
+      - 'Makefile.in'
+      - 'proton'
+      - 'proton_lse.py'
+      - 'tools/lse-emu/**'
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-lse:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install AArch64 cross tools and QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross qemu-user
+      - name: Build and validate Proton package output
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lse-dist"
+          CC=aarch64-linux-gnu-gcc \
+          OBJDUMP=aarch64-linux-gnu-objdump \
+            tools/lse-emu/build.sh "$out"
+          library="$out/files/lib/wine/aarch64-unix/liblse_emu.so"
+          test -s "$library"
+          readelf -h "$library" | grep -q 'Machine:.*AArch64'
+          test -s "$out/files/LICENSE.LSE-Emu"
+          test -s "$out/files/NOTICE.LSE-Emu"
+          tar -C "$out" -cf "$RUNNER_TEMP/lse-package.tar" \
+            files/lib/wine/aarch64-unix/liblse_emu.so \
+            files/LICENSE.LSE-Emu files/NOTICE.LSE-Emu
+          tar -tf "$RUNNER_TEMP/lse-package.tar" | grep -qx 'files/lib/wine/aarch64-unix/liblse_emu.so'
+          tar -tf "$RUNNER_TEMP/lse-package.tar" | grep -qx 'files/LICENSE.LSE-Emu'
+          tar -tf "$RUNNER_TEMP/lse-package.tar" | grep -qx 'files/NOTICE.LSE-Emu'
+      - name: Run CPU detection, opcode scanner, and emulator tests
+        run: python3 -m unittest discover -s tools/lse-emu/tests -p 'test_*.py' -v
