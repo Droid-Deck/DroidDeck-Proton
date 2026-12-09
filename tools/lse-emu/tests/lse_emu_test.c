@@ -19,6 +19,8 @@ static uint32_t counter32;
 static uint16_t counter16;
 static uint8_t counter8;
 static uint64_t spin;
+static uint64_t ldap_shared = 0xA55AA55AA55AA55AULL;
+static pthread_barrier_t ldap_barrier;
 
 static void check(int ok, const char *what) {
   if (!ok) {
@@ -51,6 +53,13 @@ static uint8_t ldaddab(uint8_t *p, uint8_t v) {
   return old;
 }
 
+static __attribute__((noinline)) uint64_t competing_ldapr(uint64_t *p) {
+  register uint64_t result __asm__("x0");
+  register uintptr_t address __asm__("x1") = (uintptr_t)p;
+  __asm__ volatile(".inst 0xf8bfc020" : "=r"(result) : "r"(address) : "memory");
+  return result;
+}
+
 static uint64_t casal64(uint64_t *p, uint64_t expected, uint64_t desired) {
   __asm__ volatile("casal %x0, %x2, [%1]" : "+r"(expected) : "r"(p), "r"(desired) : "memory");
   return expected;
@@ -58,6 +67,10 @@ static uint64_t casal64(uint64_t *p, uint64_t expected, uint64_t desired) {
 
 static void *worker(void *arg) {
   (void)arg;
+  int barrier_result = pthread_barrier_wait(&ldap_barrier);
+  check(barrier_result == 0 || barrier_result == PTHREAD_BARRIER_SERIAL_THREAD, "LDAPr worker barrier");
+  check(competing_ldapr(&ldap_shared) == 0xA55AA55AA55AA55AULL,
+        "competing workers execute the same first-use LDAPR site");
   for (int i = 0; i < ROUNDS; i++) {
     ldaddal64(&counter64, 1);
     ldadd32(&counter32, 1);
@@ -262,6 +275,8 @@ int main(int argc, char **argv) {
   check(threads_wanted >= 1 && threads_wanted <= MAX_THREADS, "thread count");
   single_forms();
   single_forms();
+  check(pthread_barrier_init(&ldap_barrier, NULL, (unsigned)threads_wanted) == 0,
+        "initialize LDAPR worker barrier");
 
   pthread_t threads[MAX_THREADS];
   int started = 0;
@@ -280,6 +295,7 @@ int main(int argc, char **argv) {
       return err;
     }
   }
+  check(pthread_barrier_destroy(&ldap_barrier) == 0, "destroy LDAPR worker barrier");
   uint64_t total = (uint64_t)threads_wanted * ROUNDS;
   check(counter64 == total, "64-bit counter");
   check(counter32 == (uint32_t)total, "32-bit counter");
