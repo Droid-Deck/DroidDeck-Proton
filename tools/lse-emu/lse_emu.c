@@ -724,7 +724,7 @@ static void try_patch(uintptr_t pc, uint32_t insn) {
     int patch_result = patch_word(pc, b);
     if (patch_result) {
         logsite(patch_result == -2 ? "rx-restore-failed" : "mprotect-failed", pc, insn);
-        bad[(pc >> 2) & 255] = pc; st_failed++;
+        bad[(pc >> 2) & 255] = pc; __atomic_add_fetch(&st_failed, 1, __ATOMIC_RELAXED);
         if (patch_result == -2)
             (void)sc(SYS_exit_group, 128 + SIGSEGV, 0, 0, 0, 0, 0);
         goto out;
@@ -1263,9 +1263,9 @@ __attribute__((destructor)) static void fini(void) {
     if (!stats) return;
     char b[160]; int n = 0;
     n = add_str(b, n, "lse_emu: pid=");   n = add_dec(b, n, (unsigned long)getpid());
-    n = add_str(b, n, " traps=");         n = add_dec(b, n, st_traps);
-    n = add_str(b, n, " patched=");       n = add_dec(b, n, st_patched);
-    n = add_str(b, n, " failed=");        n = add_dec(b, n, st_failed);
+    n = add_str(b, n, " traps=");         n = add_dec(b, n, __atomic_load_n(&st_traps, __ATOMIC_RELAXED));
+    n = add_str(b, n, " patched=");       n = add_dec(b, n, __atomic_load_n(&st_patched, __ATOMIC_RELAXED));
+    n = add_str(b, n, " failed=");        n = add_dec(b, n, __atomic_load_n(&st_failed, __ATOMIC_RELAXED));
     b[n++] = '\n';
     (void)!write(2, b, n);
 }
