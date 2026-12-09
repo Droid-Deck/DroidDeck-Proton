@@ -629,12 +629,14 @@ static void prepare_seccomp_install(void) {
         __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
         return;
     }
+    patching = 1;
     while (!trylock())
         (void)sc(SYS_futex, (long)&plock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
     __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
     unlock();
     (void)sc(SYS_futex, (long)&plock, FUTEX_WAKE_PRIVATE, INT32_MAX, 0, 0, 0);
+    patching = 0;
 }
 
 // Overwrite one instruction word with a branch (single aligned release store), then flush the icache.
