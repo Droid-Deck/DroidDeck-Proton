@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <linux/seccomp.h>
 #include <pthread.h>
 
 extern char **environ;
@@ -604,6 +605,7 @@ static volatile int seccomp_filter_installed;
 static volatile uintptr_t patch_page;
 /* A per-thread guard prevents recursive acquisition from a nested SIGILL. */
 static __thread volatile sig_atomic_t patching;
+static __thread volatile sig_atomic_t patch_lock_owned;
 
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAKE_PRIVATE 129
@@ -611,14 +613,31 @@ static size_t kernel_page_size = 4096;
 static uintptr_t bad[256];
 
 // Try-lock, a handler that interrupts try_patch on the same thread and traps again must never spin on a lock it already owns. A skipped site is simply retried on its next trap.
-static int  trylock(void) { return !__atomic_exchange_n(&plock, 1, __ATOMIC_ACQUIRE); }
-static void unlock(void)  { __atomic_store_n(&plock, 0, __ATOMIC_RELEASE); }
+static int trylock(void) {
+    uint64_t previous_mask = 0, all_signals = UINT64_MAX;
+    long blocked = sc(SYS_rt_sigprocmask, SIG_BLOCK,
+                      (long)&all_signals, (long)&previous_mask, 8, 0, 0);
+    if (blocked < 0) return -1;
+    int acquired = !__atomic_exchange_n(&plock, 1, __ATOMIC_ACQUIRE);
+    if (acquired) patch_lock_owned = 1;
+    (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
+    return acquired;
+}
+static void unlock(void) {
+    uint64_t previous_mask = 0, all_signals = UINT64_MAX;
+    long blocked = sc(SYS_rt_sigprocmask, SIG_BLOCK,
+                      (long)&all_signals, (long)&previous_mask, 8, 0, 0);
+    patch_lock_owned = 0;
+    __atomic_store_n(&plock, 0, __ATOMIC_RELEASE);
+    if (blocked == 0)
+        (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
+}
 
 /* Serialize seccomp installation with the complete text-patching transaction.
    A signal handler on the patching thread cannot wait for its own lock; in that
    case restore any transient RWX page before allowing the filter to install. */
 static void prepare_seccomp_install(void) {
-    if (patching) {
+    if (patch_lock_owned) {
         uintptr_t page = __atomic_load_n(&patch_page, __ATOMIC_ACQUIRE);
         if (page) {
             size_t page_size = kernel_page_size ? kernel_page_size : 4096;
@@ -630,8 +649,15 @@ static void prepare_seccomp_install(void) {
         return;
     }
     patching = 1;
-    while (!trylock())
+    int lock_result;
+    while ((lock_result = trylock()) == 0)
         (void)sc(SYS_futex, (long)&plock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
+    if (lock_result < 0) {
+        __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
+        patching = 0;
+        return;
+    }
     __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
     unlock();
@@ -648,17 +674,25 @@ static int patch_word(uintptr_t pc, uint32_t v) {
     (void)v;
     return -1;
 #endif
+    uint64_t previous_mask = 0;
+    uint64_t all_signals = UINT64_MAX;
+    long mask_result = sc(SYS_rt_sigprocmask, SIG_BLOCK,
+                          (long)&all_signals, (long)&previous_mask, 8, 0, 0);
+    if (mask_result < 0) return -1;
+
     size_t page_size = kernel_page_size ? kernel_page_size : 4096;
     uintptr_t page = pc & ~((uintptr_t)page_size - 1);
     __atomic_store_n(&patch_page, page, __ATOMIC_RELEASE);
     if (__atomic_load_n(&seccomp_filter_installed, __ATOMIC_ACQUIRE) ||
         sc(SYS_mprotect, page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0)) {
         __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
         return -1;
     }
     if (__atomic_load_n(&seccomp_filter_installed, __ATOMIC_ACQUIRE)) {
         (void)sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0);
         __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
         return -1;
     }
     __atomic_store_n((uint32_t *)pc, v, __ATOMIC_RELEASE);
@@ -667,19 +701,23 @@ static int patch_word(uintptr_t pc, uint32_t v) {
        this page while patch_word was interrupted. Do not issue another mprotect. */
     if (__atomic_load_n(&seccomp_filter_installed, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
         return 0;
     }
     if (sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0)) {
         if (!sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0)) {
             __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+            (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
             return 0;
         }
         if (sc(SYS_mprotect, page, page_size, PROT_READ, 0, 0, 0))
             (void)sc(SYS_mprotect, page, page_size, PROT_NONE, 0, 0, 0);
         __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
         return -2;  // instruction was written, but execution permission could not be restored
     }
     __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+    (void)sc(SYS_rt_sigprocmask, SIG_SETMASK, (long)&previous_mask, 0, 8, 0, 0);
     return 0;
 }
 
@@ -687,7 +725,6 @@ static void try_patch(uintptr_t pc, uint32_t insn) {
     uint32_t w[17];
     if (__atomic_load_n(&seccomp_filter_installed, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&patch_enabled, __ATOMIC_ACQUIRE)) return;
-    if (bad[(pc >> 2) & 255] == pc) return;
     if (!gen(w, 0, 0, insn)) { logsite("unsupported-form", pc, insn); return; }   // not a patchable form
     // The remaining generated atomic stubs save scratch registers on the guest
     // stack. Keep them on the trap path: a later caller may have no stack headroom.
@@ -697,14 +734,16 @@ static void try_patch(uintptr_t pc, uint32_t insn) {
     /* Mark this thread before touching the lock: the lock operation itself
        can fault and re-enter this handler on CPUs without native LSE. */
     patching = 1;
-    if (!trylock()) {
-        /* Nested faults return at the function entry while this thread
-           owns or waits for the patch operation. */
-        for (;;) {
-            (void)sc(SYS_futex, (long)&plock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
-            if (trylock()) break;
-        }
+    int lock_result = trylock();
+    while (lock_result == 0) {
+        (void)sc(SYS_futex, (long)&plock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
+        lock_result = trylock();
     }
+    if (lock_result < 0) {
+        patching = 0;
+        return;
+    }
+    if (bad[(pc >> 2) & 255] == pc) goto out;
     const struct file_range *recorded = recorded_range(pc);
     if (!recorded || !read_ranges(recorded, pc)) {
         logsite("not-current-file-mapping", pc, insn);
@@ -882,18 +921,20 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     if (act) requested = *act;
     struct app_action snapshot;
     if (act) {
+        load_app_action(&snapshot);
+        struct ksa kernel_action = { (void *)on_sigill,
+            SA_SIGINFO | SA_ONSTACK | SA_NODEFER |
+            ((requested.sa_flags & SA_RESTART) ? SA_RESTART : 0), 0, 0 };
+        long result = sc(SYS_rt_sigaction, SIGILL, (long)&kernel_action, 0, 8, 0, 0);
+        if (result < 0) {
+            errno = (int)-result;
+            return -1;
+        }
         if (publish_app_action((void *)requested.sa_sigaction, (unsigned long)requested.sa_flags,
                                &requested.sa_mask, 1, &snapshot) < 0) return -1;
         app_replaced = 1;
     } else {
         load_app_action(&snapshot);
-    }
-    if (act) {
-        struct ksa kernel_action = { (void *)on_sigill,
-            SA_SIGINFO | SA_ONSTACK | SA_NODEFER |
-            ((requested.sa_flags & SA_RESTART) ? SA_RESTART : 0), 0, 0 };
-        if (sc(SYS_rt_sigaction, SIGILL, (long)&kernel_action, 0, 8, 0, 0) < 0)
-            return -1;
     }
     if (old) {
         memset(old, 0, sizeof *old);
@@ -997,7 +1038,7 @@ long syscall(long n, ...) {
     }
     int installing_seccomp = 0;
 #ifdef SYS_seccomp
-    installing_seccomp = (n == SYS_seccomp);
+    installing_seccomp = (n == SYS_seccomp && a[0] == SECCOMP_SET_MODE_FILTER);
 #endif
     if (n == SYS_prctl && a[0] == PR_SET_SECCOMP) installing_seccomp = 1;
     if (installing_seccomp) prepare_seccomp_install();
@@ -1042,9 +1083,14 @@ static void put_hex(uint64_t v) {
     (void)!write(2, b, 18);
 }
 
+static volatile sig_atomic_t emu_env_initialized;
+static volatile sig_atomic_t emu_env_enabled_latched;
+
 static int lse_env_enabled(void) {
-    /* IFUNC resolvers run during relocation, before libc environment access is
-       guaranteed. Check the initialized environment at trap time instead. */
+    /* Before the constructor, the IFUNC-installed handler must inspect the
+       inherited environment. Once init() runs, keep that startup decision:
+       Wine may legitimately alter or remove its environment later. */
+    if (emu_env_initialized) return emu_env_enabled_latched;
     for (char **entry = environ; entry && *entry; entry++) {
         const char *p = *entry;
         if (p[0] == 'L' && p[1] == 'S' && p[2] == 'E' && p[3] == '_' &&
@@ -1239,7 +1285,9 @@ __attribute__((constructor)) static void init(void) {
     // Always remove it when emulation is disabled, even if HWCAP disagrees with
     // the resolver's view of the CPU features.
     const char *emu_env = getenv("LSE_EMU");
-    if (!emu_env || emu_env[0] != '1') {
+    emu_env_enabled_latched = (emu_env && emu_env[0] == '1');
+    emu_env_initialized = 1;
+    if (!emu_env_enabled_latched) {
         early_disabled = 1;
         disable_early();
         return;

@@ -1,9 +1,11 @@
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_armv8_a import parse_lse_instructions
+from check_armv8_a import is_binary, modules_from, parse_lse_instructions
 
 
 class Armv8BaselineOpcodeTest(unittest.TestCase):
@@ -35,6 +37,22 @@ class Armv8BaselineOpcodeTest(unittest.TestCase):
     def test_byte_oriented_objdump_output_is_parsed(self):
         disassembly = "00000010: 20 fc 9f c8  ldaddal x0, x1, [x2]"
         self.assertEqual(parse_lse_instructions(disassembly), [(1, "ldaddal")])
+
+    def test_unreadable_candidate_is_an_error_not_silently_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "module.so"
+            candidate.write_bytes(b"not an ELF")
+            with mock.patch.object(Path, "open", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    is_binary(candidate)
+
+    def test_unreadable_file_in_directory_cannot_produce_a_false_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "module.so"
+            candidate.write_bytes(b"not an ELF")
+            with mock.patch("check_armv8_a.is_binary", side_effect=OSError("read failed")):
+                with self.assertRaises(OSError):
+                    modules_from([Path(directory)])
 
 
 if __name__ == "__main__":

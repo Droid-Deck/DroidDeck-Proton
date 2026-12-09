@@ -17,17 +17,11 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
-# LSE atomic mnemonics and their acquire/release / size aliases:
-# CAS, CASP, SWP, LD{ADD,CLR,EOR,SET,SMAX,SMIN,UMAX,UMIN},
-# and ST aliases of the same RMW families.
 LSE_MNEMONIC = re.compile(
     r"^(?:cas|casp|swp|ld(?:add|clr|eor|set|smax|smin|umax|umin)|"
     r"st(?:add|clr|eor|set|smax|smin|umax|umin))[a-z0-9]*$",
     re.IGNORECASE,
 )
-
-# llvm-objdump normally prints one 32-bit word before the mnemonic for AArch64.
-# Accept byte-oriented output too, while avoiding address/label lines.
 DISASSEMBLY_LINE = re.compile(
     r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2,8}\s+)+([a-z][a-z0-9.]*)\b",
     re.IGNORECASE,
@@ -45,11 +39,10 @@ def parse_lse_instructions(disassembly: str) -> list[tuple[int, str]]:
 
 
 def is_binary(path: Path) -> bool:
-    try:
-        with path.open("rb") as stream:
-            magic = stream.read(4)
-    except OSError:
-        return False
+    # Only a successfully read, non-ELF/non-PE file is a normal non-module.
+    # Permission and I/O errors must reach main() instead of being skipped.
+    with path.open("rb") as stream:
+        magic = stream.read(4)
     return magic.startswith(b"\x7fELF") or magic[:2] == b"MZ"
 
 
@@ -79,20 +72,17 @@ def run_objdump(objdump: str, module: Path) -> tuple[str, str]:
     )
     if header.returncode:
         raise RuntimeError(f"{objdump} -f {module} failed: {header.stderr.strip()}")
-    # Inspect the objdump file-format field only. The full header also prints
-    # the input pathname, which can contain misleading architecture strings.
     format_match = re.search(r"^file format\s+(\S+)", header.stdout, re.IGNORECASE | re.MULTILINE)
     architecture_match = re.search(r"^architecture:\s*([^,\n]+)", header.stdout, re.IGNORECASE | re.MULTILINE)
     metadata = " ".join(value.lower() for value in (format_match.group(1) if format_match else "", architecture_match.group(1) if architecture_match else ""))
     if not any(token in metadata for token in ("aarch64", "arm64")):
         raise RuntimeError(f"{module}: not identified as an AArch64/ARM64 module")
-    architecture = metadata
     result = subprocess.run(
         [objdump, "-d", str(module)], check=False, capture_output=True, text=True
     )
     if result.returncode:
         raise RuntimeError(f"{objdump} -d {module} failed: {result.stderr.strip()}")
-    return architecture, result.stdout
+    return metadata, result.stdout
 
 
 def main(argv: list[str] | None = None) -> int:

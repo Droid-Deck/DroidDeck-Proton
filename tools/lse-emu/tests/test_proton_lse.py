@@ -103,28 +103,88 @@ class PreloadConfigurationTest(unittest.TestCase):
         self.assertFalse(configure_lse_preload(env, str(self.library), "aarch64", "processor : 0\n"))
         self.assertEqual(env, before)
 
-    def test_session_environment_reaches_wine_and_wineserver(self):
-        env = {"LD_PRELOAD": "/tmp/overlay.so"}
-        configure_lse_preload(env, str(self.library), "aarch64", ARMV8_0)
+    def test_session_init_wine_environment_reaches_wine_and_wineserver(self):
+        import types
 
-        class SessionStub:
-            pass
+        runtime = Path(self.temp.name)
+        library = runtime / "lib/wine/aarch64-unix/liblse_emu.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"test fixture")
 
-        session = SessionStub()
-        session.env = env
+        settings = types.ModuleType("user_settings")
+        settings.user_settings = {"LC_ALL": "user-locale", "LSE_EMU_PATCH": "1"}
+        proton = types.SimpleNamespace(
+            user_settings_file="user_settings.py",
+            host_pe_arch="aarch64-windows",
+            lib_dir=str(runtime) + "/",
+            dist_dir="/fake/dist/",
+            media_dir="/fake/media/",
+            bin_dir="/fake/bin/",
+        )
+        session = proton_launcher.Session.__new__(proton_launcher.Session)
+        session.env = {}
         session.log_file = None
-        commands = (["files/bin-arm64/wine", "wineboot"],
-                    ["files/bin-arm64/wineserver", "-w"])
-        with mock.patch.object(proton_launcher.subprocess, "call", return_value=0) as call:
+
+        def configure(env, path):
+            return configure_lse_preload(env, path, "aarch64", ARMV8_0)
+
+        with mock.patch.dict(sys.modules, {"user_settings": settings}), \
+             mock.patch.dict("os.environ", {"PATH": "/bin"}, clear=True), \
+             mock.patch.object(proton_launcher, "g_proton", proton), \
+             mock.patch.object(proton_launcher, "file_exists", return_value=True), \
+             mock.patch.object(proton_launcher, "log"), \
+             mock.patch.object(proton_launcher, "prepend_to_env_str"), \
+             mock.patch.object(proton_launcher, "configure_lse_preload", side_effect=configure), \
+             mock.patch.object(proton_launcher.subprocess, "call", return_value=0) as call:
+            session.init_wine()
+            self.assertEqual(session.env["LC_ALL"], "user-locale")
+            self.assertEqual(session.env["LSE_EMU_PATCH"], "1")
+            commands = (
+                ["files/bin-arm64/wine", "wineboot"],
+                ["files/bin-arm64/wineserver", "-w"],
+            )
             for command in commands:
                 proton_launcher.Session.run_proc(session, command)
 
         self.assertEqual([entry.args[0] for entry in call.call_args_list], list(commands))
-        self.assertTrue(all(entry.kwargs["env"] is env for entry in call.call_args_list))
-        for entry in call.call_args_list:
-            preload = entry.kwargs["env"]["LD_PRELOAD"].split(":", 1)[0]
-            self.assertTrue(Path(preload).is_symlink())
-            self.assertEqual(Path(preload).resolve(), self.library.resolve())
+        self.assertTrue(all(entry.kwargs["env"] is session.env for entry in call.call_args_list))
+        preload = session.env["LD_PRELOAD"].split(":", 1)[0]
+        self.assertTrue(Path(preload).is_symlink())
+        self.assertEqual(Path(preload).resolve(), library.resolve())
+
+    def test_tab_in_existing_preload_filename_is_preserved(self):
+        tabbed = "/tmp/overlay\\tname.so"
+        env = {"LD_PRELOAD": tabbed}
+        self.assertTrue(configure_lse_preload(env, str(self.library), "aarch64", ARMV8_0))
+        self.assert_preload_library(env, [tabbed])
+
+    def test_alias_uses_safe_tmp_path_even_when_tmpdir_contains_delimiters(self):
+        env = {}
+        with tempfile.TemporaryDirectory(prefix="unsafe tmp:") as unsafe_tmp:
+            with mock.patch.dict("os.environ", {"TMPDIR": unsafe_tmp}):
+                self.assertTrue(configure_lse_preload(env, str(self.library), "aarch64", ARMV8_0))
+        alias = env["LD_PRELOAD"].split(":", 1)[0]
+        self.assertNotIn(" ", alias)
+        self.assertNotIn(":", alias)
+        self.assertTrue(Path(alias).is_symlink())
+
+    def test_mkdtemp_failure_falls_back_to_safe_original_path(self):
+        safe_library = Path(self.temp.name) / "safe-lse.so"
+        safe_library.write_bytes(b"test fixture")
+        env = {}
+        with mock.patch("proton_lse.tempfile.mkdtemp", side_effect=OSError("no temp space")):
+            self.assertTrue(configure_lse_preload(env, str(safe_library), "aarch64", ARMV8_0))
+        self.assertEqual(env["LD_PRELOAD"], str(safe_library))
+
+    def test_mkdtemp_failure_does_not_use_delimited_original_path(self):
+        unsafe_dir = Path(self.temp.name) / "path with space"
+        unsafe_dir.mkdir()
+        unsafe_library = unsafe_dir / "liblse.so"
+        unsafe_library.write_bytes(b"test fixture")
+        env = {}
+        with mock.patch("proton_lse.tempfile.mkdtemp", side_effect=OSError("no temp space")):
+            self.assertFalse(configure_lse_preload(env, str(unsafe_library), "aarch64", ARMV8_0))
+        self.assertEqual(env, {})
 
 
 if __name__ == "__main__":

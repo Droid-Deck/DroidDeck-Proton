@@ -144,7 +144,8 @@ class LseEmuTest(unittest.TestCase):
             ),
             "min/max must remain on the stack-safe trap path",
         )
-        self.assertNotRegex(result.stderr, r"unhandled pc=.*insn=0x(?!0000000000000000(?:\n|$))[0-9a-f]{16}")
+        # put_hex() emits a fixed 16-digit uint64_t, including for the 32-bit instruction word.
+        self.assertNotRegex(result.stderr, r"unhandled pc=.*insn=0x(?!0000000000000000(?:\\n|$))[0-9a-f]{16}")
 
     def test_patch_syscall_error_falls_back_to_trap_emulation(self):
         for cpu in NO_LSE_CPUS:
@@ -173,6 +174,26 @@ class LseEmuTest(unittest.TestCase):
         for cpu in NO_LSE_CPUS:
             with self.subTest(cpu=cpu):
                 self.patched(cpu=cpu, threads=4)
+
+    def test_emulation_decision_is_latched_after_constructor(self):
+        for cpu in NO_LSE_CPUS:
+            with self.subTest(cpu=cpu):
+                result = self.run_on(cpu, f"LD_PRELOAD={self.library}", "LSE_EMU=1",
+                                     program_args=["unset-env"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("latched LSE setting ok", result.stdout)
+
+    def test_seccomp_action_query_does_not_disable_patching(self):
+        for cpu in NO_LSE_CPUS:
+            with self.subTest(cpu=cpu):
+                log = Path(self.tmp.name) / f"seccomp-query-{cpu}.log"
+                log.unlink(missing_ok=True)
+                result = self.run_on(cpu, f"LD_PRELOAD={self.library}", "LSE_EMU=1",
+                                     "LSE_EMU_PATCH=1", "LSE_EMU_STATS=1", f"LSE_EMU_LOG={log}",
+                                     program_args=["seccomp-query"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("seccomp query ok", result.stdout)
+                self.assertRegex(result.stderr, r"patched=[1-9]\d* failed=0")
 
     def test_it_stays_off_without_the_switch(self):
         for cpu in NO_LSE_CPUS:

@@ -10,6 +10,8 @@
 #include <ucontext.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/seccomp.h>
 
 #define MAX_THREADS 8
 #define ROUNDS 20000
@@ -271,6 +273,20 @@ int main(int argc, char **argv) {
     puts("sigill actions ok");
     return 0;
   }
+  if (argc == 2 && strcmp(argv[1], "unset-env") == 0) {
+    check(unsetenv("LSE_EMU") == 0, "remove LSE_EMU after constructor");
+    single_forms();
+    puts("latched LSE setting ok");
+    return 0;
+  }
+  if (argc == 2 && strcmp(argv[1], "seccomp-query") == 0) {
+    uint32_t action = SECCOMP_RET_ALLOW;
+    check(syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) == 0,
+          "SECCOMP_GET_ACTION_AVAIL query");
+    single_forms();
+    puts("seccomp query ok");
+    return 0;
+  }
   int threads_wanted = argc > 1 ? atoi(argv[1]) : 4;
   check(threads_wanted >= 1 && threads_wanted <= MAX_THREADS, "thread count");
   single_forms();
@@ -283,9 +299,10 @@ int main(int argc, char **argv) {
   for (; started < threads_wanted; started++) {
     int err = pthread_create(&threads[started], NULL, worker, NULL);
     if (err != 0) {
-      for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+      /* Workers already created are waiting for the full barrier count. Joining
+         them here would deadlock; terminate the test process and its workers. */
       fprintf(stderr, "pthread_create failed: %s\n", strerror(err));
-      return err;
+      exit(err);
     }
   }
   for (int i = 0; i < started; i++) {
