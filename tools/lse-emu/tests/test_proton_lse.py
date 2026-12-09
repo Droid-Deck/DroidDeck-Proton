@@ -73,7 +73,7 @@ class PreloadConfigurationTest(unittest.TestCase):
         }
         enabled = configure_lse_preload(env, str(self.library), "aarch64", ARMV8_0)
         self.assertTrue(enabled)
-        self.assertEqual(env["LD_PRELOAD"], f"{self.library}:/tmp/overlay.so")
+        self.assert_preload_library(env, "/tmp/overlay.so")
         self.assertEqual(env["LSE_EMU_PATCH"], "1")
 
     def test_explicit_emulator_opt_out_leaves_environment_unchanged(self):
