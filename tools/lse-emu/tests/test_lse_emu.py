@@ -68,6 +68,12 @@ class LseEmuTest(unittest.TestCase):
                 result = self.run_on(cpu)
                 self.assertEqual(result.returncode, -4, result.stdout + result.stderr)
 
+    def test_dependency_constructor_respects_lse_opt_out(self):
+        for cpu in NO_LSE_CPUS:
+            with self.subTest(cpu=cpu):
+                result = self.run_on(cpu, f"LD_PRELOAD={self.library}", "LSE_EMU=0", program=self.early_program)
+                self.assertEqual(result.returncode, -4, result.stdout + result.stderr)
+
     def test_dependency_constructor_can_execute_lse_before_preload_init(self):
         for cpu in NO_LSE_CPUS:
             with self.subTest(cpu=cpu):
