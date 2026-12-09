@@ -1,0 +1,62 @@
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index b3d9254..1c6b0b7 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -71,16 +71,18 @@ namespace dxvk {
+     if (status)
+       return DXGI_ERROR_INVALID_CALL;
+ 
+-    VkSemaphore semaphore = m_fence->handle();
++    if (m_fence) {
++      VkSemaphore semaphore = m_fence->handle();
+ 
+-    VkSemaphoreWaitInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+-    info.semaphoreCount = 1;
+-    info.pSemaphores = &semaphore;
+-    info.pValues = &acquire.FenceValue;
++      VkSemaphoreWaitInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
++      info.semaphoreCount = 1;
++      info.pSemaphores = &semaphore;
++      info.pValues = &acquire.FenceValue;
+ 
+-    if (m_vkd->vkWaitSemaphores(m_vkd->device(), &info, -1)) {
+-      Logger::warn("DxvkKeyedMutex::AcquireSync: Failed to wait semaphore");
+-      return DXGI_ERROR_INVALID_CALL;
++      if (m_vkd->vkWaitSemaphores(m_vkd->device(), &info, -1)) {
++        Logger::warn("DxvkKeyedMutex::AcquireSync: Failed to wait semaphore");
++        return DXGI_ERROR_INVALID_CALL;
++      }
+     }
+ 
+     m_fenceValue = acquire.FenceValue;
+@@ -93,19 +95,23 @@ namespace dxvk {
+     if (!m_owned.load(std::memory_order_acquire))
+       return DXGI_ERROR_INVALID_CALL;
+ 
+-    VkSemaphoreSignalInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
+-    info.semaphore = m_fence->handle();
+-    info.value = m_fenceValue + 1;
++    uint64_t fenceValue = m_fenceValue;
+ 
+-    if (m_vkd->vkSignalSemaphore(m_vkd->device(), &info)) {
+-      Logger::warn("D3D11DXGIKeyedMutex::ReleaseSync: Failed to signal semaphore");
+-      return DXGI_ERROR_INVALID_CALL;
++    if (m_fence) {
++      VkSemaphoreSignalInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
++      info.semaphore = m_fence->handle();
++      info.value = ++fenceValue;
++
++      if (m_vkd->vkSignalSemaphore(m_vkd->device(), &info)) {
++        Logger::warn("D3D11DXGIKeyedMutex::ReleaseSync: Failed to signal semaphore");
++        return DXGI_ERROR_INVALID_CALL;
++      }
+     }
+ 
+     D3DKMT_RELEASEKEYEDMUTEX release = { };
+     release.hKeyedMutex = m_kmtLocal;
+     release.Key = key;
+-    release.FenceValue = m_fenceValue + 1;
++    release.FenceValue = fenceValue;
+ 
+     if (D3DKMTReleaseKeyedMutex(&release)) {
+       Logger::warn("D3D11DXGIKeyedMutex::ReleaseSync: Failed to release mutex.");
