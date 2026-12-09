@@ -12,6 +12,13 @@ name: Build DroidDeck-Proton (aarch64)
 # cached is skipped. Only the wine group keeps the time-sliced stages (up to three).
 
 on:
+  # One-shot build trigger for the ARMv8.0 compatibility branch.
+  # The paths filter prevents ordinary source pushes from launching expensive builds.
+  push:
+    branches:
+      - armv8.0-lse-emulation
+    paths:
+      - .github/workflows/build-aarch64.yml
   workflow_dispatch:
     inputs:
       publish:
