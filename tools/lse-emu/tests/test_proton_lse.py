@@ -49,11 +49,18 @@ class PreloadConfigurationTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def assert_preload_library(self, env, suffix):
+        entries = env["LD_PRELOAD"].split(":")
+        self.assertEqual(entries[1:], [suffix])
+        preload = Path(entries[0])
+        self.assertTrue(preload.is_symlink())
+        self.assertEqual(preload.resolve(), self.library.resolve())
+
     def test_missing_lse_prepends_library_and_sets_safe_defaults(self):
         env = {"LD_PRELOAD": "/tmp/overlay.so", "WINE_LD_PRELOAD": "wine-helper.so"}
         enabled = configure_lse_preload(env, str(self.library), "aarch64", ARMV8_0)
         self.assertTrue(enabled)
-        self.assertEqual(env["LD_PRELOAD"], f"{self.library}:/tmp/overlay.so")
+        self.assert_preload_library(env, "/tmp/overlay.so")
         self.assertEqual(env["LSE_EMU"], "1")
         self.assertEqual(env["LSE_EMU_PATCH"], "0")
         self.assertEqual(env["WINE_LD_PRELOAD"], "wine-helper.so")
@@ -106,8 +113,10 @@ class PreloadConfigurationTest(unittest.TestCase):
 
         self.assertEqual([entry.args[0] for entry in call.call_args_list], list(commands))
         self.assertTrue(all(entry.kwargs["env"] is env for entry in call.call_args_list))
-        self.assertTrue(all(entry.kwargs["env"]["LD_PRELOAD"].startswith(str(self.library))
-                            for entry in call.call_args_list))
+        for entry in call.call_args_list:
+            preload = entry.kwargs["env"]["LD_PRELOAD"].split(":", 1)[0]
+            self.assertTrue(Path(preload).is_symlink())
+            self.assertEqual(Path(preload).resolve(), self.library.resolve())
 
 
 if __name__ == "__main__":
