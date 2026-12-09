@@ -79,9 +79,14 @@ def run_objdump(objdump: str, module: Path) -> tuple[str, str]:
     )
     if header.returncode:
         raise RuntimeError(f"{objdump} -f {module} failed: {header.stderr.strip()}")
-    architecture = header.stdout.lower()
-    if not any(token in architecture for token in ("aarch64", "arm64")):
+    # Inspect the objdump file-format field only. The full header also prints
+    # the input pathname, which can contain misleading architecture strings.
+    format_match = re.search(r"^file format\s+(\S+)", header.stdout, re.IGNORECASE | re.MULTILINE)
+    architecture_match = re.search(r"^architecture:\s*([^,\n]+)", header.stdout, re.IGNORECASE | re.MULTILINE)
+    metadata = " ".join(value.lower() for value in (format_match.group(1) if format_match else "", architecture_match.group(1) if architecture_match else ""))
+    if not any(token in metadata for token in ("aarch64", "arm64")):
         raise RuntimeError(f"{module}: not identified as an AArch64/ARM64 module")
+    architecture = metadata
     result = subprocess.run(
         [objdump, "-d", str(module)], check=False, capture_output=True, text=True
     )
