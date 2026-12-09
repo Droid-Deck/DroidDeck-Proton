@@ -767,6 +767,8 @@ static unsigned char app_action_state[APP_ACTION_SLOTS];
 static unsigned int app_action_readers;
 static struct app_action *current_app_action = &default_app_action;
 struct ksa { void *h; unsigned long f; void *restorer; uint64_t mask; };
+
+static void on_sigill(int sig, siginfo_t *si, void *ctx);
 static struct ksa early_previous;
 static volatile int early_saved_valid, early_disabled;
 
