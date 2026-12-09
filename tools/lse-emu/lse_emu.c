@@ -1007,11 +1007,19 @@ long syscall(long n, ...) {
             memset(&requested_mask, 0, sizeof requested_mask);
             if (act) memcpy(&requested_mask, &requested.mask, sizeof requested.mask);
             struct app_action snapshot;
+            load_app_action(&snapshot);
             if (act) {
-                if (publish_app_action(requested.h, requested.f, &requested_mask, 1, &snapshot) < 0) return -1;
+                struct ksa kernel_action = { (void *)on_sigill,
+                    SA_SIGINFO | SA_ONSTACK | SA_NODEFER |
+                    ((requested.f & SA_RESTART) ? SA_RESTART : 0), 0, 0 };
+                long result = sc(SYS_rt_sigaction, SIGILL, (long)&kernel_action, 0, 8, 0, 0);
+                if (result < 0) {
+                    errno = (int)-result;
+                    return -1;
+                }
+                if (publish_app_action(requested.h, requested.f, &requested_mask, 1, &snapshot) < 0)
+                    return -1;
                 app_replaced = 1;
-            } else {
-                load_app_action(&snapshot);
             }
             if (old) {
                 memset(old, 0, sizeof *old);
@@ -1019,13 +1027,6 @@ long syscall(long n, ...) {
                     old->h = snapshot.h; old->f = snapshot.f;
                     memcpy(&old->mask, &snapshot.mask, sizeof old->mask);
                 }
-            }
-            if (act) {
-                struct ksa kernel_action = { (void *)on_sigill,
-                    SA_SIGINFO | SA_ONSTACK | SA_NODEFER |
-                    ((requested.f & SA_RESTART) ? SA_RESTART : 0), 0, 0 };
-                if (sc(SYS_rt_sigaction, SIGILL, (long)&kernel_action, 0, 8, 0, 0) < 0)
-                    return -1;
             }
             /* act was staged before old was written, so aliased buffers are safe. */
             return 0;

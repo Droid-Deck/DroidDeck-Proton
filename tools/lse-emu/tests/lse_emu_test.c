@@ -281,7 +281,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && strcmp(argv[1], "seccomp-query") == 0) {
     uint32_t action = SECCOMP_RET_ALLOW;
-    check(syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) == 0,
+    check(syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, (unsigned long)&action, 0UL, 0UL, 0UL) == 0,
           "SECCOMP_GET_ACTION_AVAIL query");
     single_forms();
     puts("seccomp query ok");
