@@ -585,9 +585,9 @@ static void logstats(const char *tag) {
     char b[160]; int n = 0;
     n = add_str(b, n, "pid="); n = add_dec(b, n, (unsigned long)sc(SYS_getpid, 0, 0, 0, 0, 0, 0));
     n = add_str(b, n, " ");    n = add_str(b, n, tag);
-    n = add_str(b, n, " traps=");   n = add_dec(b, n, st_traps);
-    n = add_str(b, n, " patched="); n = add_dec(b, n, st_patched);
-    n = add_str(b, n, " failed=");  n = add_dec(b, n, st_failed);
+    n = add_str(b, n, " traps=");   n = add_dec(b, n, __atomic_load_n(&st_traps, __ATOMIC_RELAXED));
+    n = add_str(b, n, " patched="); n = add_dec(b, n, __atomic_load_n(&st_patched, __ATOMIC_RELAXED));
+    n = add_str(b, n, " failed=");  n = add_dec(b, n, __atomic_load_n(&st_failed, __ATOMIC_RELAXED));
     n = add_str(b, n, " arenas=");  n = add_dec(b, n, (unsigned long)narena);
     b[n++] = '\n';
     logwrite(b, n);
@@ -597,6 +597,9 @@ static void logstats(const char *tag) {
 
 static volatile int plock, patch_enabled, stats;
 static volatile int seccomp_filter_installed;
+/* Nonzero while the original text page is temporarily writable. The child
+   atfork handler restores RX even when fork interrupts the patch transaction. */
+static volatile uintptr_t patch_page;
 /* A per-thread guard prevents recursive acquisition from a nested SIGILL. */
 static __thread volatile sig_atomic_t patching;
 
@@ -620,16 +623,24 @@ static int patch_word(uintptr_t pc, uint32_t v) {
 #endif
     size_t page_size = kernel_page_size ? kernel_page_size : 4096;
     uintptr_t page = pc & ~((uintptr_t)page_size - 1);
-    if (sc(SYS_mprotect, page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0)) return -1;
+    __atomic_store_n(&patch_page, page, __ATOMIC_RELEASE);
+    if (sc(SYS_mprotect, page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0)) {
+        __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
     __atomic_store_n((uint32_t *)pc, v, __ATOMIC_RELEASE);
     __builtin___clear_cache((char *)pc, (char *)pc + 4);
     if (sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0)) {
-        if (!sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0))
+        if (!sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0)) {
+            __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
             return 0;
+        }
         if (sc(SYS_mprotect, page, page_size, PROT_READ, 0, 0, 0))
             (void)sc(SYS_mprotect, page, page_size, PROT_NONE, 0, 0, 0);
+        __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
         return -2;  // instruction was written, but execution permission could not be restored
     }
+    __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -663,7 +674,7 @@ static void try_patch(uintptr_t pc, uint32_t insn) {
     }
     if (*(volatile uint32_t *)pc != insn) goto out;
     uintptr_t slot = alloc_slot(pc);
-    if (!slot) { logsite("no-arena", pc, insn); bad[(pc >> 2) & 255] = pc; st_failed++; goto out; }
+    if (!slot) { logsite("no-arena", pc, insn); bad[(pc >> 2) & 255] = pc; __atomic_add_fetch(&st_failed, 1, __ATOMIC_RELAXED); goto out; }
     int n = gen(w, slot, pc + 4, insn);
 
     for (int k = 0; k < n; k++) ((volatile uint32_t *)slot)[k] = w[k];
@@ -683,7 +694,7 @@ static void try_patch(uintptr_t pc, uint32_t insn) {
             (void)sc(SYS_exit_group, 128 + SIGSEGV, 0, 0, 0, 0, 0);
         goto out;
     }
-    st_patched++;
+    __atomic_add_fetch(&st_patched, 1, __ATOMIC_RELAXED);
     logsite("patched", pc, insn);
 out:
     unlock();
@@ -744,6 +755,12 @@ static void reset_after_fork(void) {
     for (int i = 0; i < APP_ACTION_SLOTS; i++)
         __atomic_store_n(&app_action_state[i], current == &app_action_slots[i] ? ACTION_IN_USE : ACTION_FREE,
                          __ATOMIC_RELEASE);
+    uintptr_t page = __atomic_load_n(&patch_page, __ATOMIC_ACQUIRE);
+    if (page) {
+        size_t page_size = kernel_page_size ? kernel_page_size : 4096;
+        (void)sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0);
+        __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&plock, 0, __ATOMIC_RELEASE);
     patching = 0;
     restore_action_signals(blocked, &previous);
@@ -830,6 +847,13 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     } else {
         load_app_action(&snapshot);
     }
+    if (act) {
+        struct ksa kernel_action = { (void *)on_sigill,
+            SA_SIGINFO | SA_ONSTACK | SA_NODEFER |
+            ((requested.sa_flags & SA_RESTART) ? SA_RESTART : 0), 0, 0 };
+        if (sc(SYS_rt_sigaction, SIGILL, (long)&kernel_action, 0, 8, 0, 0) < 0)
+            return -1;
+    }
     if (old) {
         memset(old, 0, sizeof *old);
         if (snapshot.valid) {
@@ -913,6 +937,13 @@ long syscall(long n, ...) {
                     memcpy(&old->mask, &snapshot.mask, sizeof old->mask);
                 }
             }
+            if (act) {
+                struct ksa kernel_action = { (void *)on_sigill,
+                    SA_SIGINFO | SA_ONSTACK | SA_NODEFER |
+                    ((requested.f & SA_RESTART) ? SA_RESTART : 0), 0, 0 };
+                if (sc(SYS_rt_sigaction, SIGILL, (long)&kernel_action, 0, 8, 0, 0) < 0)
+                    return -1;
+            }
             /* act was staged before old was written, so aliased buffers are safe. */
             return 0;
         }
@@ -972,6 +1003,13 @@ static void put_hex(uint64_t v) {
 }
 
 static void on_sigill(int sig, siginfo_t *si, void *ctx) {
+    /* Detect an abandoned forwarding frame on synchronous faults too: a
+       siglongjmp skips forward_app_sigill's TLS cleanup. */
+    uintptr_t stack_marker = (uintptr_t)&stack_marker;
+    if (forwarding_app_handler && stack_marker >= forwarding_app_stack) {
+        forwarding_app_handler = 0;
+        forwarding_app_stack = 0;
+    }
     if (!si || si->si_code <= 0) {
         uintptr_t marker = (uintptr_t)&marker;
         /* A siglongjmp can abandon the forwarding frame; detect the stale TLS
@@ -1006,10 +1044,10 @@ static void on_sigill(int sig, siginfo_t *si, void *ctx) {
 
     if (emulate(uc, insn)) {
         uc->uc_mcontext.pc = pc + 4;
-        st_traps++;
+        unsigned long traps = __atomic_add_fetch(&st_traps, 1, __ATOMIC_RELAXED);
         if (__atomic_load_n(&patch_enabled, __ATOMIC_ACQUIRE)) try_patch(pc, insn);
         else if (logon) logsite("no-patch", pc, insn);
-        if (logon && !(st_traps & 0x3FFF)) logstats("stats");    // every 16384 traps
+        if (logon && !(traps & 0x3FFF)) logstats("stats");    // every 16384 traps
         return;
     }
 
@@ -1121,6 +1159,13 @@ static void disable_early(void) {
 __attribute__((constructor)) static void init(void) {
     (void)pthread_atfork(NULL, NULL, reset_after_fork);
     resolve();
+    /* A seccomp filter can be inherited across exec without passing through
+       our syscall hooks. PR_GET_SECCOMP is the authoritative process status. */
+    long seccomp_mode = sc(SYS_prctl, PR_GET_SECCOMP, 0, 0, 0, 0, 0);
+    if (seccomp_mode > 0) {
+        __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
+    }
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size > 0 && (((unsigned long)page_size & ((unsigned long)page_size - 1)) == 0))
         kernel_page_size = (size_t)page_size;
