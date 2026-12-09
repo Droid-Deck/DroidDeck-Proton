@@ -40,6 +40,7 @@ apply_all_in_dir() {
     # StarCraft II: avoid GPU hangs with D3D9 constant buffer streaming on Navi 10 (#790, #845).
     apply_patch "../patches/dxvk/starcraft2-disable-constant-buffer-streaming-on-navi10.patch"
     apply_patch "../patches/dxvk/dxvk-keyed-mutex-without-fence.patch"
+    apply_patch "../patches/dxvk/d3d11-keyed-mutex-release-flushes-pending-work.patch"
     popd
 
     pushd d7vk
