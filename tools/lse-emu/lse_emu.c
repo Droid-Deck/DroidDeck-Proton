@@ -612,6 +612,29 @@ static uintptr_t bad[256];
 static int  trylock(void) { return !__atomic_exchange_n(&plock, 1, __ATOMIC_ACQUIRE); }
 static void unlock(void)  { __atomic_store_n(&plock, 0, __ATOMIC_RELEASE); }
 
+/* Serialize seccomp installation with the complete text-patching transaction.
+   A signal handler on the patching thread cannot wait for its own lock; in that
+   case restore any transient RWX page before allowing the filter to install. */
+static void prepare_seccomp_install(void) {
+    if (patching) {
+        uintptr_t page = __atomic_load_n(&patch_page, __ATOMIC_ACQUIRE);
+        if (page) {
+            size_t page_size = kernel_page_size ? kernel_page_size : 4096;
+            (void)sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0);
+            __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    while (!trylock())
+        (void)sc(SYS_futex, (long)&plock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
+    __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
+    unlock();
+    (void)sc(SYS_futex, (long)&plock, FUTEX_WAKE_PRIVATE, INT32_MAX, 0, 0, 0);
+}
+
 // Overwrite one instruction word with a branch (single aligned release store), then flush the icache.
 static int patch_word(uintptr_t pc, uint32_t v) {
 #ifdef LSE_EMU_TEST_DENY_MPROTECT
@@ -624,12 +647,24 @@ static int patch_word(uintptr_t pc, uint32_t v) {
     size_t page_size = kernel_page_size ? kernel_page_size : 4096;
     uintptr_t page = pc & ~((uintptr_t)page_size - 1);
     __atomic_store_n(&patch_page, page, __ATOMIC_RELEASE);
-    if (sc(SYS_mprotect, page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0)) {
+    if (__atomic_load_n(&seccomp_filter_installed, __ATOMIC_ACQUIRE) ||
+        sc(SYS_mprotect, page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0)) {
+        __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    if (__atomic_load_n(&seccomp_filter_installed, __ATOMIC_ACQUIRE)) {
+        (void)sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0);
         __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
         return -1;
     }
     __atomic_store_n((uint32_t *)pc, v, __ATOMIC_RELEASE);
     __builtin___clear_cache((char *)pc, (char *)pc + 4);
+    /* A same-thread signal handler may have installed seccomp and restored
+       this page while patch_word was interrupted. Do not issue another mprotect. */
+    if (__atomic_load_n(&seccomp_filter_installed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0)) {
         if (!sc(SYS_mprotect, page, page_size, PROT_READ | PROT_EXEC, 0, 0, 0)) {
             __atomic_store_n(&patch_page, 0, __ATOMIC_RELEASE);
@@ -898,6 +933,7 @@ int prctl(int opt, ...) {
     unsigned long a3 = va_arg(ap, unsigned long), a4 = va_arg(ap, unsigned long);
     va_end(ap);
     resolve();
+    if (opt == PR_SET_SECCOMP) prepare_seccomp_install();
     int result = (int)real_syscall(SYS_prctl, (long)opt, a1, a2, a3, a4);
     if (opt == PR_SET_SECCOMP && result == 0) {
         __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
@@ -953,18 +989,16 @@ long syscall(long n, ...) {
             return real_syscall(n, a[0], &m, a[2], a[3], a[4], a[5]);
         }
     }
+    int installing_seccomp = 0;
+#ifdef SYS_seccomp
+    installing_seccomp = (n == SYS_seccomp);
+#endif
+    if (n == SYS_prctl && a[0] == PR_SET_SECCOMP) installing_seccomp = 1;
+    if (installing_seccomp) prepare_seccomp_install();
     long result = real_syscall(n, a[0], a[1], a[2], a[3], a[4], a[5]);
 #ifdef SYS_seccomp
-    if (active && n == SYS_seccomp &&
-        (result == 0 || (result >= 0 && (a[1] & 8UL) != 0))) {
-        __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
-    }
+    (void)result; /* Patching remains disabled even if installation is rejected. */
 #endif
-    if (active && n == SYS_prctl && a[0] == PR_SET_SECCOMP && result == 0) {
-        __atomic_store_n(&seccomp_filter_installed, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&patch_enabled, 0, __ATOMIC_RELEASE);
-    }
     return result;
 }
 
