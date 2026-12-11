@@ -41,6 +41,8 @@ from filelock import FileLock
 from random import randrange
 from pathlib import Path
 
+from proton_lse import configure_lse_preload
+
 import protonfixes
 
 #To enable debug logging, copy "user_settings.sample.py" to "user_settings.py"
@@ -2146,6 +2148,28 @@ class Session:
         else:
             self.env.pop("LC_ALL", "")
 
+        # User overrides must be present before selecting LSE defaults. Existing
+        # Steam/launcher environment values retain precedence.
+        self.used_user_settings = {}
+        if file_exists(g_proton.user_settings_file, follow_symlinks=True):
+            try:
+                import user_settings # pyright: ignore [reportMissingImports]
+                for key, value in user_settings.user_settings.items():
+                    if key not in self.env:
+                        self.env[key] = value
+                        self.used_user_settings[key] = value
+            except Exception:
+                log("************************************************")
+                log("THERE IS AN ERROR IN YOUR user_settings.py FILE:")
+                log("%s" % sys.exc_info()[1])
+                log("************************************************")
+
+        if g_proton.host_pe_arch == "aarch64-windows":
+            configure_lse_preload(
+                self.env,
+                os.path.join(g_proton.lib_dir, "wine", "aarch64-unix", "liblse_emu.so"),
+            )
+
         # FIXME: temporary workaround to libxkbcommon's current integration
         if "XLOCALEDIR" not in self.env:
             self.env["XLOCALEDIR"] = g_proton.dist_dir + "share/X11/locale"
@@ -2362,21 +2386,8 @@ class Session:
     def init_session(self, update_prefix_files):
         self.env["WINEPREFIX"] = g_compatdata.prefix_dir
 
-        #load environment overrides
-        used_user_settings = {}
-        if file_exists(g_proton.user_settings_file, follow_symlinks=True):
-            try:
-                import user_settings # pyright: ignore [reportMissingImports]
-                for key, value in user_settings.user_settings.items():
-                    if key not in self.env:
-                        self.env[key] = value
-                        used_user_settings[key] = value
-            except Exception:
-                log("************************************************")
-                log("THERE IS AN ERROR IN YOUR user_settings.py FILE:")
-                log("%s" % sys.exc_info()[1])
-                log("************************************************")
-
+        # Settings were loaded in init_wine before LSE defaults were selected.
+        used_user_settings = self.used_user_settings
         if "PROTON_LOG" in self.env and nonzero(self.env["PROTON_LOG"]):
             self.env.setdefault("WINEDEBUG", "+timestamp,+pid,+tid,+seh,+unwind,+threadname,+debugstr,+loaddll,+mscoree")
             self.env.setdefault("DXVK_LOG_LEVEL", "info")
