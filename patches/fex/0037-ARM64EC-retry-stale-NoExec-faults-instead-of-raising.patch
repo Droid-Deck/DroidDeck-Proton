@@ -19,12 +19,14 @@ build this branch too.
 On FEX with fault-free synchronous faults the ARM64EC fault reaches
 SynchronousExceptionHandler instead of ResetToConsistentState, so the same
 check runs there too and the guest continues from its packed context.
+Ported to FEX-2612.1, where SynchronousExceptionHandler builds the record with ReconstructExceptionRecordFromSynchronousFault: the retry still runs right after StoreStateToPackedECContext, before the exception is raised.
+
 ---
  Source/Windows/ARM64EC/Module.cpp | 74 +++++++++++++++++++++++++++++++
  1 file changed, 74 insertions(+)
 
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 07c70b91d..8e5dbbf8c 100644
+index edaf91596..9eaa764fb 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -678,6 +678,71 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
@@ -99,7 +101,7 @@ index 07c70b91d..8e5dbbf8c 100644
  [[noreturn]]
  static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
    // Coming in to this function, the guest state is synchronized and the host thread is in a safe location.
-@@ -689,6 +754,11 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+@@ -688,6 +753,11 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
    __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
  
    auto Context = StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR));
@@ -108,10 +110,10 @@ index 07c70b91d..8e5dbbf8c 100644
 +    ERROR_AND_DIE_FMT("NtContinue returned");
 +  }
 +
-   EXCEPTION_RECORD Record = {};
+   EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Thread->CurrentFrame->SynchronousFaultData);
  
-   switch (Fault.Signal) {
-@@ -996,6 +1066,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   RaiseException(Thread, Record, Context);
+@@ -983,6 +1053,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
      return true;
    }
  
@@ -122,6 +124,3 @@ index 07c70b91d..8e5dbbf8c 100644
    if (IsEmulatorStackAddress(CPUArea, reinterpret_cast<uint64_t>(__builtin_frame_address(0)))) {
      Exception::RethrowGuestException(Thread, *Exception, *NativeContext);
      LogMan::Msg::DFmt("Rethrowing onto guest stack: {:X}", NativeContext->Sp);
--- 
-2.53.0
-

@@ -17,7 +17,8 @@ WINE_TIER_TAGS="bp-11.14-tier1 bp-11.14-tier2 bp-11.14-tier3 bp-11.14-tier4 bp-1
 WINE_TIER2_FOLLOWUPS=""
 # DXVK: GE-Proton11-14's pin (v3.1.1-235).
 DXVK_COMMIT=f90f1bf180f41356695ddf3df6af62119fb64a3e
-# FEX: GE-Proton11-14's pin 490bb02f (FEX-2611-68), with patches/fex on top.
+# FEX: FEX-2612.1 (89de3589), with patches/fex on top: tools/fex/patches of Droid-Deck/DroidDeck at FEX_PATCHES_REF.
+FEX_PATCHES_REF=d11db12fe829b5835767d048d07bc94359552ae2
 STEAMRT_IMAGE=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm:4.0.20260714.251823-0
 # The wineserver protocol (protocol.def and its generated headers) must equal this commit's (tier 4).
 WINE_PROTOCOL_BASE=f7b2a8e08eccb4a2aa4ae9f7a798fc7959416fc5

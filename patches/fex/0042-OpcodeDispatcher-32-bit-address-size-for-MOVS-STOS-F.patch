@@ -23,52 +23,60 @@ pointing at the TEB, so the cached base must not be reloaded from the
 emulated GDT; POP FS/GS used to do exactly that.
 
 Built as 2610-d2rfix28.
+Ported to FEX-2612.1 on top of tools/fex 0021: the Linux build keeps 0021's checked FS/GS selector load in 64-bit mode (#GP on a bad selector, base cleared), which its anti-cheat emulation relies on. The selector-only MOV and POP FS/GS changes apply to the Windows build only, as they did in DroidDeck-Proton.
+
 ---
- .../Interface/Core/OpcodeDispatcher.cpp       | 72 ++++++++++++-------
+ .../Interface/Core/OpcodeDispatcher.cpp       | 76 +++++++++++++------
  .../Source/Interface/Core/OpcodeDispatcher.h  |  2 +
- 2 files changed, 48 insertions(+), 26 deletions(-)
+ 2 files changed, 56 insertions(+), 22 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 901a92287..04fbf9d28 100644
+index 27491cea4..518992f2e 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -457,6 +457,11 @@ void OpDispatchBuilder::POPSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
+@@ -482,6 +482,13 @@ void OpDispatchBuilder::POPSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
    default: break; // Do nothing
    }
  
++#ifdef _WIN32
 +  if (Is64BitMode && (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX || SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX)) {
 +    // See MOVSegOp: in 64-bit mode only the selector changes, the base stays.
 +    return;
 +  }
++#endif
 +
    UpdatePrefixFromSegment(NewSegment, SegmentReg);
  }
  
-@@ -1281,8 +1286,10 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
+@@ -1337,7 +1344,14 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
          _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
          UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX);
        } else {
--        LogMan::Msg::EFmt("We don't support modifying GS selector in 64bit mode!");
--        DecodeFailure = true;
++#ifdef _WIN32
 +        // 64-bit mode: a valid instruction that loads the selector only. The FS/GS bases live in MSRs there and the OS
 +        // keeps GS pointing at the TEB, so the cached base must not be touched (the GDT walk in UpdatePrefixFromSegment
 +        // would clobber it). Protectors execute this as an anti-debug probe; refusing it raised a bogus #UD every time.
 +        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
++#else
+         MOVSegFSGS64(Op, Src, offsetof(FEXCore::Core::CPUState, gs_idx), offsetof(FEXCore::Core::CPUState, gs_cached));
++#endif
        }
        break;
      case FEXCore::X86State::REG_RSP: // FS
-@@ -1291,8 +1298,8 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
+@@ -1346,7 +1360,12 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
          _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
          UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX);
        } else {
--        LogMan::Msg::EFmt("We don't support modifying FS selector in 64bit mode!");
--        DecodeFailure = true;
++#ifdef _WIN32
 +        // See GS above.
 +        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
++#else
+         MOVSegFSGS64(Op, Src, offsetof(FEXCore::Core::CPUState, fs_idx), offsetof(FEXCore::Core::CPUState, fs_cached));
++#endif
        }
        break;
      default: UnimplementedOp(Op); return;
-@@ -3297,14 +3304,25 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
+@@ -3343,14 +3362,25 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
    }
  }
  
@@ -96,7 +104,7 @@ index 901a92287..04fbf9d28 100644
    const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
  
    if (!Repeat) {
-@@ -3312,7 +3330,8 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
+@@ -3358,7 +3388,8 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
      Ref Src = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
  
      // Only ES prefix
@@ -106,7 +114,7 @@ index 901a92287..04fbf9d28 100644
  
      // Store to memory where RDI points
      if (CTX->IsMemcpyAtomicTSOEnabled()) {
-@@ -3322,40 +3341,41 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
+@@ -3368,40 +3399,41 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
      }
  
      // Offset the pointer
@@ -158,7 +166,7 @@ index 901a92287..04fbf9d28 100644
  
      auto DstSegment = GetSegment(0, FEXCore::X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
      auto SrcSegment = GetSegment(Op->Flags, FEXCore::X86Tables::DecodeFlags::FLAG_DS_PREFIX);
-@@ -3381,11 +3401,13 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
+@@ -3427,11 +3459,13 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
      }
  
      StoreGPRRegister(X86State::REG_RCX, Constant(0));
@@ -176,7 +184,7 @@ index 901a92287..04fbf9d28 100644
  
      if (CTX->IsMemcpyAtomicTSOEnabled()) {
        auto Src = _LoadMemGPRAutoTSO(Size, RSI, Size);
-@@ -3397,11 +3419,9 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
+@@ -3443,11 +3477,9 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
        _StoreMem(RegClass::GPR, Size, Src, RDI, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
      }
  
@@ -192,10 +200,10 @@ index 901a92287..04fbf9d28 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 91fbb1645..4c4daa126 100644
+index 601db6009..1d2dc9ea7 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-@@ -1609,6 +1609,8 @@ private:
+@@ -1620,6 +1620,8 @@ private:
  #undef OpcodeArgs
  
    Ref AppendSegmentOffset(Ref Value, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false);
@@ -204,6 +212,3 @@ index 91fbb1645..4c4daa126 100644
    Ref GetSegment(uint32_t Flags, uint32_t DefaultPrefix = FEXCore::X86Tables::DecodeFlags::FLAG_NO_PREFIX, bool Override = false);
  
    void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
--- 
-2.53.0
-

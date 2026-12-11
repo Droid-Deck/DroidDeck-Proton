@@ -51,7 +51,6 @@ into NotifyMemoryAlloc's new tracked-allocation check (ba800514).
  Source/Windows/Common/InvalidationTracker.cpp | 37 ++++++---
  Source/Windows/Common/InvalidationTracker.h   |  2 +
  9 files changed, 177 insertions(+), 17 deletions(-)
- create mode 100644 FEXCore/include/FEXCore/Utils/DiagCounters.h
 
 diff --git a/CodeEmitter/CodeEmitter/Buffer.h b/CodeEmitter/CodeEmitter/Buffer.h
 index 602eeb674..752ed3f60 100644
@@ -94,7 +93,7 @@ index 602eeb674..752ed3f60 100644
  
    size_t GetCursorOffset() const {
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 2f4f976f6..32a5767a8 100644
+index b6132aef2..324b52c1a 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -8,6 +8,7 @@ desc: Glues Frontend, OpDispatcher and IR Opts & Compilation, LookupCache, Dispa
@@ -105,7 +104,7 @@ index 2f4f976f6..32a5767a8 100644
  #include <cstdint>
  #ifdef ZYDIS_DISASSEMBLER
  #include <Zydis/Zydis.h>
-@@ -353,10 +354,17 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
+@@ -357,10 +358,17 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
  }
  
  bool ContextImpl::InitCore() {
@@ -123,7 +122,7 @@ index 2f4f976f6..32a5767a8 100644
  
    // Initialize the CPU core signal handlers & DispatcherConfig
    Dispatcher = FEXCore::CPU::Dispatcher::Create(this);
-@@ -494,6 +502,7 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
+@@ -505,6 +513,7 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
  
  void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
    FEXCORE_PROFILE_INSTANT("ClearCodeCache");
@@ -131,16 +130,16 @@ index 2f4f976f6..32a5767a8 100644
  
    if (NewCodeBuffer) {
      // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
-@@ -1109,6 +1118,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
-   Thread->FrontendDecoder->ResetExecutableRangeCache();
+@@ -1135,6 +1144,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
+   }
  
    if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
 +    FEXCore::Diag::Note(FEXCore::Diag::ErasedRanges, Length);
      FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCallRetFlushCount, 1);
  
-     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 435afed5e..54f4819c2 100644
+index 777b4b51d..223551de6 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -11,6 +11,7 @@ desc: Main glue logic of the arm64 splatter backend
@@ -159,7 +158,7 @@ index 435afed5e..54f4819c2 100644
    FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
  
    const auto PrevNumAllocations = Relocations.size();
-@@ -1176,6 +1178,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -1177,6 +1179,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
  }
  
  CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {
@@ -294,7 +293,7 @@ index 000000000..2bba1783f
 +}
 +} // namespace FEXCore::Diag
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 9bf3b557e..4cf494eaf 100644
+index d56d9556f..fcfc1673d 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -6,6 +6,7 @@ desc: Implements the ARM64EC BT module API using FEXCore
@@ -313,7 +312,7 @@ index 9bf3b557e..4cf494eaf 100644
    InvalidationTracker->InvalidateAlignedInterval(FirstPage, LastPage - FirstPage + FEXCore::Utils::FEX_PAGE_SIZE, false);
  
    Fault.FaultToTopAndGeneratedException = false;
-@@ -851,6 +853,7 @@ public:
+@@ -837,6 +839,7 @@ public:
    }
  
    void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
@@ -321,7 +320,7 @@ index 9bf3b557e..4cf494eaf 100644
      InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
    }
  
-@@ -1267,6 +1270,7 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+@@ -1254,6 +1257,7 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
      // (TYPE & MEM_RESERVE) = No need to track
      const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
      if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
@@ -329,7 +328,7 @@ index 9bf3b557e..4cf494eaf 100644
        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
      }
      ThreadCreationMutex.unlock();
-@@ -1282,6 +1286,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+@@ -1269,6 +1273,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
      ThreadCreationMutex.lock();
    } else {
      if (!Status) {
@@ -337,7 +336,7 @@ index 9bf3b557e..4cf494eaf 100644
        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
      }
      ThreadCreationMutex.unlock();
-@@ -1297,6 +1302,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+@@ -1284,6 +1289,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
      ThreadCreationMutex.lock();
    } else {
      if (!Status) {
@@ -345,7 +344,7 @@ index 9bf3b557e..4cf494eaf 100644
        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
      }
      ThreadCreationMutex.unlock();
-@@ -1324,6 +1330,7 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
+@@ -1311,6 +1317,7 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
      const uint64_t GuestSize = static_cast<uint64_t>(Size);
  
      if (!HandleImageMap(GuestAddress) && IsLikelyMapViewNotification(GuestAddress, GuestSize, Prot)) {
@@ -353,7 +352,7 @@ index 9bf3b557e..4cf494eaf 100644
        InvalidationTracker->HandleMemoryProtectionNotification(GuestAddress, GuestSize, Prot);
      }
    }
-@@ -1340,6 +1347,7 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
+@@ -1327,6 +1334,7 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
    if (!After) {
      ThreadCreationMutex.lock();
      auto [Start, Size] = InvalidationTracker->InvalidateContainingSection(reinterpret_cast<uint64_t>(Address), true);
@@ -361,7 +360,7 @@ index 9bf3b557e..4cf494eaf 100644
      if (Size) {
        HandleImageUnmap(Start, Size);
      }
-@@ -1354,6 +1362,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+@@ -1341,6 +1349,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
    }
  
    std::scoped_lock Lock(ThreadCreationMutex);
@@ -369,7 +368,7 @@ index 9bf3b557e..4cf494eaf 100644
    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
  }
  
-@@ -1363,6 +1372,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+@@ -1350,6 +1359,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
    }
  
    std::scoped_lock Lock(ThreadCreationMutex);
@@ -377,7 +376,7 @@ index 9bf3b557e..4cf494eaf 100644
    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
  }
  
-@@ -1372,6 +1382,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+@@ -1359,6 +1369,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
    }
  
    std::scoped_lock Lock(ThreadCreationMutex);
@@ -385,7 +384,7 @@ index 9bf3b557e..4cf494eaf 100644
    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
  }
  
-@@ -1422,8 +1433,20 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1409,8 +1420,20 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
      return;
    }
  
@@ -503,6 +502,3 @@ index d2a80bcaa..b814fe7e0 100644
    void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
    bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
  
--- 
-2.53.0
-
