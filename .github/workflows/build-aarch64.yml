@@ -372,6 +372,14 @@ jobs:
           if grep -laF Banner-Proton "$T"/files/lib/*/libav*.so*; then echo "old name in FFmpeg"; fail=1; fi
           (cd "$T" && sha256sum files/lib/wine/aarch64-unix/ntdll.so files/bin-arm64/wineserver $shell32s) | tee sums.txt
           exit $fail
+      - name: patches/fex is tools/fex/patches of Droid-Deck/DroidDeck
+        run: |
+          . banner-proton/PINS
+          git init -q dd
+          git -C dd fetch -q --depth 1 --filter=blob:none https://github.com/Droid-Deck/DroidDeck.git "$FEX_PATCHES_REF"
+          git -C dd checkout -q FETCH_HEAD -- tools/fex/patches
+          diff -r dd/tools/fex/patches patches/fex
+          echo "ok: patches/fex = Droid-Deck/DroidDeck $FEX_PATCHES_REF tools/fex/patches"
       - name: Debug files, FEX version and the igdext copy
         run: |
           NAME="${{ needs.meta.outputs.build_name }}"
@@ -386,6 +394,7 @@ jobs:
           fexver=$(grep -aoE 'FEX-[0-9]{4}(\.[0-9]+)?-[0-9]+-g[0-9a-f]{6,}' "$(find x -name libarm64ecfex.dll | head -1)" | head -1 || true)
           if [ -z "$fexver" ]; then echo "FEX has no version name"; exit 1; fi
           echo "ok: FEX version $fexver"
+          case "$fexver" in "$(cat patches/fex/release)"-*) ;; *) echo "FEX $fexver is not $(cat patches/fex/release)"; exit 1 ;; esac
           tar -C x -xzf new/$NAME.tar.gz --wildcards '*/aarch64-windows/libwow64fex.dll'
           ec=$(find x -name libarm64ecfex.dll | head -1) wow=$(find x -name libwow64fex.dll | head -1)
           if ! grep -aq FEX_DEBUGLOG "$ec" || ! grep -aq compilefault "$ec" || ! grep -aq FEX_DEBUGLOG "$wow"; then

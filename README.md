@@ -46,7 +46,7 @@ _Formerly Banner-Proton; releases up to 11-7.2 used the old name._
 | GE-Proton (`proton-ge-custom` tag `GE-Proton11-14`) | `777d72b4ae50b3121ac46df2a7605bb2d6156840` |
 | DXVK (same as GE: v3.1.1-235) | `f90f1bf180f41356695ddf3df6af62119fb64a3e` |
 | Valve Wine `bleeding-edge` (same as GE, 2026-11-21) | `a47c73f52fd7b2efafc1c560710f3a5099ae51e0` |
-| FEX (same as GE: `FEX-2611-68`, plus `patches/fex`) | `490bb02f6e6b7b50f17049e5bb254bd5a6a2b779` |
+| FEX (`FEX-2612.1`, plus `patches/fex` = `tools/fex/patches` of Droid-Deck/DroidDeck at `FEX_PATCHES_REF`) | `89de358992ff7d14a789010f320d067866d9697d` |
 | CachyOS Wine `cachyos_11.0_20261014/main` (release `cachyos-11.0-20261015-slr`) | `cd14106e4fc0f96006005b07985e49cc1517e9c0` |
 | CachyOS Wine `cachyos_11.0_20261014/dev` (unreleased; two HID commits in tier 3) | `c3808057d6` |
 | DroidDeck-Proton Wine `banner-proton/11.14` (+ the winex11 offscreen-check cache) | `23ea0b02ace10ef0fe19e34d3ade6c421dce4ff8` |
