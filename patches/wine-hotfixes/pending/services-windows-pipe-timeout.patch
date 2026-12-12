@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sun, 29 Nov 2026 21:08:11 -0500
+Subject: [PATCH] services: Wait as long as Windows for a service to connect.
+
+Windows waits 30 seconds for a started service to connect to its control
+pipe, and reads ServicesPipeTimeout as a DWORD. Wine waited 10 seconds and
+only read a string value, so services whose start-up takes longer under
+emulation were killed and restarted in a loop.
+---
+ programs/services/services.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 35bdf16db2..6a6530ce6e 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -41,7 +41,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(service);
+ 
+ struct scmdatabase *active_database;
+ 
+-DWORD service_pipe_timeout = 10000;
++DWORD service_pipe_timeout = 30000;
+ DWORD service_kill_timeout = 60000;
+ static DWORD default_preshutdown_timeout = 180000;
+ static DWORD autostart_delay = 120000;
+@@ -1240,9 +1240,13 @@ static void load_registry_parameters(void)
+     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control", &key )) return;
+ 
+     count = sizeof(buffer);
+-    if (!RegQueryValueExW( key, L"ServicesPipeTimeout", NULL, &type, (BYTE *)buffer, &count ) &&
+-        type == REG_SZ && (val = wcstol( buffer, NULL, 10 )))
+-        service_pipe_timeout = val;
++    if (!RegQueryValueExW( key, L"ServicesPipeTimeout", NULL, &type, (BYTE *)buffer, &count ))
++    {
++        if (type == REG_DWORD && count == sizeof(DWORD)) val = *(DWORD *)buffer;
++        else if (type == REG_SZ) val = wcstol( buffer, NULL, 10 );
++        else val = 0;
++        if (val) service_pipe_timeout = val;
++    }
+ 
+     count = sizeof(buffer);
+     if (!RegQueryValueExW( key, L"WaitToKillServiceTimeout", NULL, &type, (BYTE *)buffer, &count ) &&
+-- 
+2.43.0
+

@@ -28,15 +28,15 @@ apply "$root/patches/wine-hotfixes/pending/winedmo-accept-input-after-drain.patc
 apply "$root/patches/wine-hotfixes/pending/mmdevapi-skip-death-stranding-code-hooks-on-arm64ec.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-get-context-null.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-futex-entry-pool.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-fill-hybrid-pointers-in-image-copies.patch"
+apply "$root/patches/wine-hotfixes/pending/winebus-preserve-signal-handlers-when-initializing-sdl.patch"
+apply "$root/patches/wine-hotfixes/pending/services-windows-pipe-timeout.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-fixed-allocations-above-host-address-limit.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-keep-libc-in-native-syscall-dispatch-range.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-treat-syscalls-from-host-code-as-native.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-retry-blocking-signals-dropped-by-a-tracer.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-map-pe-header-from-file-under-emulation.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-share-large-image-pages.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
-  cd "$root/FEX"
-  for p in "$root"/patches/fex/*.patch; do
-    echo "FEX patch: $(basename "$p")"
-    patch -Np1 --forward < "$p"
-  done
-  # FEX's rpmalloc is a submodule of its own, out of reach of the series above.
-  for p in "$root"/patches/fex/rpmalloc/*.patch; do
-    echo "FEX rpmalloc patch: $(basename "$p")"
-    patch -d External/rpmalloc -Np1 --forward < "$p"
-  done
+  bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
