@@ -1,7 +1,7 @@
 [submodule "wine"]
 	path = wine
 	url = https://github.com/The412Banner/proton-wine
-	branch = banner-proton/11.12
+	branch = banner-proton/11.14
 [submodule "wine-staging"]
 	path = wine-staging
 	url = https://github.com/wine-staging/wine-staging
@@ -137,3 +137,9 @@
 [submodule "dxvk-igdext"]
 	path = dxvk-igdext
 	url = https://github.com/GameTechDev/dxvk-igdext
+[submodule "sbc"]
+	path = sbc
+	url = https://kernel.googlesource.com/pub/scm/bluetooth/sbc
+[submodule "piper-phonemize"]
+	path = piper-phonemize
+	url = https://github.com/shaunren/piper-phonemize

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Thu, 3 Dec 2026 04:30:00 -0500
+Subject: [PATCH] ntdll: Map PE headers from the file when the host does not
+ execute guest code.
+
+Every PE image, header included, was read into anonymous memory so text
+sections can later become executable on strict W^X arm64 kernels. The
+header of a sectioned image never needs host execute permission, and an
+x86-64 build only runs under an emulator that never gives guest pages host
+execute permission.
+
+Off aarch64 hosts the header of a sectioned image is mapped from the file
+as upstream Wine does, so /proc/self/maps names the image at its base
+address again. Easy Anti-Cheat's launcher looks the process path up there
+and fails with "Failed to get the process' path" when the base address is
+an anonymous mapping. Flat images, whose whole range including the header
+becomes executable, keep the anonymous header everywhere.
+---
+  dlls/ntdll/unix/virtual.c | 6 +++++-
+  1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 68f6bc4..f240ecf 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3571,6 +3571,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     char *header_end;
+     char *ptr = view->base;
+     SIZE_T header_size, header_map_size, total_size = view->size;
++    BOOL anon_header = force_anon;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+     INT_PTR delta;
+ 
+@@ -3581,7 +3582,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     fstat( fd, &st );
+     header_size = min( image_info->header_size, st.st_size );
+     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
+-    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable, force_anon )))
++#ifndef __aarch64__
++    if (!(image_info->image_flags & IMAGE_FLAGS_ImageMappedFlat)) anon_header = FALSE;
++#endif
++    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable, anon_header )))
+         return status;
+ 
+     status = STATUS_INVALID_IMAGE_FORMAT;  /* generic error */
+-- 
+2.43.0
