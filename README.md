@@ -54,6 +54,11 @@ _Formerly Banner-Proton; releases up to 11-7.2 used the old name._
 vkd3d-proton (v3.1-83), vkd3d, d7vk (v2.5), dxvk-nvapi (v0.9.3-10), dxvk-igdext, lsteamclient, wineopenxr, protonfixes,
 sbc and piper-phonemize are GE-Proton11-14's pins.
 
+Unreleased: vkd3d-proton reports D3D12 feature level 12_0 on GPUs without Tiled Resources Tier 2
+(`patches/vkd3d-proton/0005`). Turnip exposes sparse 2D images only on Adreno 7xx gen3 and newer, so the Adreno 740,
+650 and older stopped at 11_1 and games that ask for a 12_0 adapter (Hades II, Kingdom Come: Deliverance II) refused
+to start. The reported tiled-resources tier is unchanged.
+
 11-14.1 moves to GE-Proton11-14 (GE-Proton11-13 and its hotfix) and carries every fix of 11-12.8 and the ones
 merged after it (below). Tiers 3–7 and the offscreen-check cache are cherry-picked onto `banner-proton/11.14`
 unchanged (`git range-diff` identical), the deferred Wine patches apply at build time as before, and the FEX
