@@ -1,0 +1,3 @@
+The packaged liblse_emu.so contains LSE-Emu from SildurFX, upstream commit 8bc9548ac6fd24a8d506b266b17ba8d0e71a9b01. Copyright (C) 2026 SildurFX. It is licensed under GPL-3.0-or-later; the corresponding GPL v3 text is in LICENSE.LSE-Emu.
+
+The source used in this port was vendored into DroidDeck by LunaDL in commit 88d44b0dc6a50fed4819206241ad0a5b9809b7bf. That copy retained fixes for NZCV preservation in min/max stubs and CASP mismatch store-back. The armv8.0-support branch's later patch-failure handling and test seam are in commits attributed by GitHub to certier. The Proton packaging and launch integration is a separate port; it does not claim authorship of the upstream emulator or LunaDL's earlier fixes.
