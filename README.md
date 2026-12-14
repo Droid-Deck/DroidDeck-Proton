@@ -44,18 +44,19 @@ _Formerly Banner-Proton; releases up to 11-7.2 used the old name._
 | Component | Commit |
 |---|---|
 | GE-Proton (`proton-ge-custom` tag `GE-Proton11-14`) | `777d72b4ae50b3121ac46df2a7605bb2d6156840` |
-| DXVK (same as GE: v3.1.1-235) | `f90f1bf180f41356695ddf3df6af62119fb64a3e` |
+| DXVK (`v3.2.1`, plus `patches/dxvk` = `tools/dxvk/patches` of Droid-Deck/DroidDeck at `DXVK_PATCHES_REF`) | `83247ae03db742faee609d31619a86dcdbfe0a3e` |
+| VKD3D-Proton (`v3.2`, plus `patches/vkd3d-proton` = `tools/vkd3d-proton/patches` of Droid-Deck/DroidDeck at `VKD3D_PATCHES_REF`) | `16ff748bd71a8662ac993fdf66f79370357608c4` |
 | Valve Wine `bleeding-edge` (same as GE, 2026-11-21) | `a47c73f52fd7b2efafc1c560710f3a5099ae51e0` |
 | FEX (`FEX-2612.1`, plus `patches/fex` = `tools/fex/patches` of Droid-Deck/DroidDeck at `FEX_PATCHES_REF`) | `89de358992ff7d14a789010f320d067866d9697d` |
 | CachyOS Wine `cachyos_11.0_20261014/main` (release `cachyos-11.0-20261015-slr`) | `cd14106e4fc0f96006005b07985e49cc1517e9c0` |
 | CachyOS Wine `cachyos_11.0_20261014/dev` (unreleased; two HID commits in tier 3) | `c3808057d6` |
 | DroidDeck-Proton Wine `banner-proton/11.14` (+ the winex11 offscreen-check cache) | `23ea0b02ace10ef0fe19e34d3ade6c421dce4ff8` |
 
-vkd3d-proton (v3.1-83), vkd3d, d7vk (v2.5), dxvk-nvapi (v0.9.3-10), dxvk-igdext, lsteamclient, wineopenxr, protonfixes,
+vkd3d, d7vk (v2.5), dxvk-nvapi (v0.9.3-10), dxvk-igdext, lsteamclient, wineopenxr, protonfixes,
 sbc and piper-phonemize are GE-Proton11-14's pins.
 
 Unreleased: vkd3d-proton reports D3D12 feature level 12_0 on GPUs without Tiled Resources Tier 2
-(`patches/vkd3d-proton/0005`). Turnip exposes sparse 2D images only on Adreno 7xx gen3 and newer, so the Adreno 740,
+(`patches/vkd3d-proton/0004`). Turnip exposes sparse 2D images only on Adreno 7xx gen3 and newer, so the Adreno 740,
 650 and older stopped at 11_1 and games that ask for a 12_0 adapter (Hades II, Kingdom Come: Deliverance II) refused
 to start. The reported tiled-resources tier is unchanged.
 
