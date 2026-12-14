@@ -15,8 +15,11 @@ WINE_TIER_TAGS="bp-11.14-tier1 bp-11.14-tier2 bp-11.14-tier3 bp-11.14-tier4 bp-1
 # verify-tier2.sh expects a fresh run of GE's wine section to equal tier 2 plus these.
 # None on banner-proton/11.14: tier 2 was made from this repo's protonprep (GE-Proton11-14, unmodified).
 WINE_TIER2_FOLLOWUPS=""
-# DXVK: GE-Proton11-14's pin (v3.1.1-235).
-DXVK_COMMIT=f90f1bf180f41356695ddf3df6af62119fb64a3e
+# DXVK v3.2.1 and VKD3D-Proton v3.2 (the submodules), with patches/dxvk and patches/vkd3d-proton on top:
+# tools/dxvk/patches and tools/vkd3d-proton/patches of Droid-Deck/DroidDeck at DXVK_PATCHES_REF and VKD3D_PATCHES_REF.
+DXVK_COMMIT=83247ae03db742faee609d31619a86dcdbfe0a3e
+DXVK_PATCHES_REF=0d5614a6b950b672fcd924a5eb5d07a28d3f79e6
+VKD3D_PATCHES_REF=0d5614a6b950b672fcd924a5eb5d07a28d3f79e6
 # FEX: FEX-2612.1 (89de3589), with patches/fex on top: tools/fex/patches of Droid-Deck/DroidDeck at FEX_PATCHES_REF.
 FEX_PATCHES_REF=675335337d04edf5a1bb751ca3b518e42d122f70
 STEAMRT_IMAGE=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm:4.0.20260714.251823-0
