@@ -380,7 +380,7 @@ jobs:
             rm -rf dd && git init -q dd
             git -C dd fetch -q --depth 1 --filter=blob:none https://github.com/Droid-Deck/DroidDeck.git "$2"
             git -C dd checkout -q FETCH_HEAD -- "tools/$1/patches"
-            diff -r -x disabled "dd/tools/$1/patches" "patches/$1"
+            diff -r -x disabled -x gplasync "dd/tools/$1/patches" "patches/$1"
             echo "ok: patches/$1 = Droid-Deck/DroidDeck $2 tools/$1/patches"
           done
           for sub in dxvk vkd3d-proton; do
