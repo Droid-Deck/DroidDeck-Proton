@@ -15,13 +15,18 @@ Carsten Gottschling: https://github.com/RoccoC/DiRTTelemetryErrorFix
 Tested 2026-10-31 on a Retroid Pocket Duo (DroidDeck, DroidDeck-Proton 11-11.9) with the same
 rule in a stand-in ws2_32.dll: DiRT Showdown with telemetry on, leaving Joyride no longer shows
 the 10038 error and the game exits cleanly.
+
+Rebased on Valve's ws2_32 "Pass control message data from WSASendMsg()"
+(e71f3277 / 438ce40d): WS2_sendto() takes a control buffer argument now.
 ---
  dlls/ws2_32/socket.c | 33 +++++++++++++++++++++++++++++++++
  1 file changed, 33 insertions(+)
 
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 557cb2b0bdb..d4ec144aa29 100644
 --- a/dlls/ws2_32/socket.c
 +++ b/dlls/ws2_32/socket.c
-@@ -3261,6 +3261,32 @@
+@@ -3308,6 +3308,32 @@ INT WINAPI WSASendTo( SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
                  lpOverlapped, lpCompletionRoutine );
  }
  
@@ -54,10 +59,10 @@ the 10038 error and the game exits cleanly.
  /***********************************************************************
   *		sendto		(WS2_32.20)
   */
-@@ -3273,7 +3299,14 @@
+@@ -3320,7 +3346,14 @@ int WINAPI sendto( SOCKET s, const char *buf, int len, int flags, const struct s
      wsabuf.buf = (char*) buf;
  
-     if ( WS2_sendto(s, &wsabuf, 1, &n, flags, to, tolen, NULL, NULL) == SOCKET_ERROR )
+     if ( WS2_sendto(s, &wsabuf, 1, NULL, &n, flags, to, tolen, NULL, NULL) == SOCKET_ERROR )
 +    {
 +        if (GetLastError() == WSAENOTSOCK && ignore_sendto_on_closed_socket())
 +        {

@@ -278,6 +278,7 @@ jobs:
           # MapleStory: Wine's own files not read-only (GE's patch in tier 2 since 11-19, ours before).
           has dlls/ntdll/unix/file.c "hide_wine_file_readonly( st, attr );" 2
           has dlls/ntdll/unix/file.c "else if (dir_folds_case( root_fd, dir, fd ))"
+          has dlls/ws2_32/socket.c "if (GetLastError() == WSAENOTSOCK && ignore_sendto_on_closed_socket())"
           has include/wine/asm.h "__ASM_NAME(\"__wine_syscall_dispatcher\")"
           has dlls/ntdll/unix/syscall.c "(ULONG_PTR *)__wine_syscall_dispatcher"
           has dlls/ntdll/unix/syscall.c "ntdll_arm64ec_sync_syscall_dispatch"
