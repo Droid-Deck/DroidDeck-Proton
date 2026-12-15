@@ -12,8 +12,9 @@ CACHYOS_WINE_COMMIT=2f5e30a7f25bdfebfff2f224f9aec2787f1b559e
 # New from the release above: tier 3's FSR1 barrier/RCAS fixes, get_unix_full_path and wine.inf regedit
 # fixes, and tier 4 (the futex spin lock series).
 WINE_REPO=https://github.com/The412Banner/proton-wine
-WINE_BRANCH=banner-proton/11.19
-WINE_TIER_TAGS="bp-11.19-tier1 bp-11.19-tier2 bp-11.19-tier3 bp-11.19-tier4 bp-11.19-tier5 bp-11.19-tier6 bp-11.19-tier7 bp-11.19-tier8"
+WINE_BRANCH=banner-proton/11.19-nolock
+# A/B build without tier 4 (the futex spin lock): tiers 5-8 cherry-picked onto tier 3.
+WINE_TIER_TAGS="bp-11.19-tier1 bp-11.19-tier2 bp-11.19-tier3 bp-11.19-nolock-tier5 bp-11.19-nolock-tier6 bp-11.19-nolock-tier7 bp-11.19-nolock-tier8"
 # Wine patches GE added after tier 2 was made, committed on top of the branch (tags, in order).
 # verify-tier2.sh expects a fresh run of GE's wine section to equal tier 2 plus these.
 # None on banner-proton/11.19: tier 2 was made from this repo's protonprep (GE-Proton11-19, unmodified).
@@ -27,7 +28,7 @@ VKD3D_PATCHES_REF=b328cefd60cff75c92fb3ea9eb26c8abe1afac45
 FEX_PATCHES_REF=675335337d04edf5a1bb751ca3b518e42d122f70
 STEAMRT_IMAGE=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm:4.0.20260714.251823-0
 # The wineserver protocol (protocol.def and its generated headers) must equal this commit's (tier 5).
-WINE_PROTOCOL_BASE=e40c8d494c53aedb7cbef99270691638c7cac8bf
+WINE_PROTOCOL_BASE=df3922a074c0fb1b24cd91839b05e2ddd2a2e791
 # Tier 6: DroidDeck's esync patch (repository, path @ commit), ported to GE-Proton11-12's in-process
 # mutex changes on banner-proton/11.12 (see the tier 5 commit there); unchanged since.
 DROIDDECK_ESYNC_PATCH="Droid-Deck/DroidDeck-Components droiddeck-esync/patches/valve-11/0001-droiddeck-esync.patch@780ab619de"

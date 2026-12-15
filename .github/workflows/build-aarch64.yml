@@ -256,9 +256,6 @@ jobs:
           has $q "winedmo_transform_set_output_format(filter->winedmo_transform,"
           # Tier 8: GetNativeSystemInfo() takes the GetSystemInfo() path in a non-WoW64 (x64 on ARM64EC) process.
           has dlls/kernelbase/memory.c "if (!is_wow64 || native_machine != IMAGE_FILE_MACHINE_AMD64)"
-          # Tier 4: CachyOS futex spin lock (1024 queues, isb as the ARM spin pause).
-          has dlls/ntdll/sync.c "static struct futex_queue futex_queues[1024];"
-          has dlls/ntdll/sync.c '__asm__ __volatile__( "isb" : : : "memory" );'
           # Tier 5: the arm64 and x86 VC runtime keys under their own names (Valve 2f1d5923 wrote x64 three times).
           has loader/wine.inf.in 'HKLM,SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\arm64,"Version",2,'
           has loader/wine.inf.in 'HKLM,SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x86,"Version",2,'
