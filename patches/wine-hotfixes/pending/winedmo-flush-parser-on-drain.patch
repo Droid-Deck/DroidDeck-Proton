@@ -18,12 +18,21 @@ the MPEG elementary stream assembler, is kept and sent once
 avcodec_receive_frame() runs dry instead of being dropped. A drained
 packet the decoder rejects is dropped with a warning and the drain
 completes, as transform_push_input() does since 0101.
+
+Rebased on GE-Proton11-19's ge-video-rework/0143 "winedmo: Flush the parser
+on drain." (Alexandre Derumier), which fixes the same Burnout Paradise case
+by flushing the parser in transform_drain() and sending its packet once.
+This patch replaces that block: the parser flush moves into
+take_drain_packet(), which also keeps a packet the decoder refuses with
+EAGAIN for later, drops a rejected one with a warning instead of failing
+the drain, and falls back to the input packet's timestamps when the
+parser has none.
 ---
- dlls/winedmo/unix_transform.c | 81 ++++++++++++++++++++++++++++-------
- 1 file changed, 66 insertions(+), 15 deletions(-)
+ dlls/winedmo/unix_transform.c | 106 +++++++++++++++++++++-------------
+ 1 file changed, 66 insertions(+), 40 deletions(-)
 
 diff --git a/dlls/winedmo/unix_transform.c b/dlls/winedmo/unix_transform.c
-index 03e51cc26c..fd30706f61 100644
+index a24cd2b835c..90c66f8d463 100644
 --- a/dlls/winedmo/unix_transform.c
 +++ b/dlls/winedmo/unix_transform.c
 @@ -64,6 +64,7 @@ struct unix_transform
@@ -34,7 +43,7 @@ index 03e51cc26c..fd30706f61 100644
  
      /* Audio output conversion */
      SwrContext         *swr;
-@@ -1153,6 +1154,7 @@ NTSTATUS transform_push_input( void *arg )
+@@ -1196,6 +1197,7 @@ NTSTATUS transform_push_input( void *arg )
              avcodec_flush_buffers( t->avctx );
              if (t->frame) av_frame_unref( t->frame );
              if (t->parsed_packet) av_packet_unref( t->parsed_packet );
@@ -42,7 +51,7 @@ index 03e51cc26c..fd30706f61 100644
              t->frame_pending = false;
              t->draining = false;
              t->video_buf_filled = 0;
-@@ -1306,6 +1308,65 @@ NTSTATUS transform_push_input( void *arg )
+@@ -1349,6 +1351,65 @@ NTSTATUS transform_push_input( void *arg )
      return STATUS_SUCCESS;
  }
  
@@ -108,7 +117,7 @@ index 03e51cc26c..fd30706f61 100644
  NTSTATUS transform_get_output( void *arg )
  {
      struct transform_get_output_params *params = arg;
-@@ -1398,6 +1459,7 @@ NTSTATUS transform_get_output( void *arg )
+@@ -1448,6 +1509,7 @@ NTSTATUS transform_get_output( void *arg )
                  TRACE( "receive %s frame ret %d pkt_dts %"PRId64" pts %"PRId64" duration %"PRId64"\n",
                         avcodec_get_name( t->avctx->codec_id ), ret,
                         (INT64)t->frame->pkt_dts, (INT64)t->frame->pts, (INT64)t->frame->duration );
@@ -116,7 +125,7 @@ index 03e51cc26c..fd30706f61 100644
              if (ret == AVERROR(EAGAIN)) { params->size = 0; return STATUS_MORE_PROCESSING_REQUIRED; }
              if (ret == AVERROR_EOF)     { params->size = 0; return STATUS_END_OF_FILE; }
              if (ret < 0)
-@@ -1662,7 +1724,7 @@ NTSTATUS transform_drain( void *arg )
+@@ -1712,7 +1774,7 @@ NTSTATUS transform_drain( void *arg )
  {
      const struct transform_drain_params *params = arg;
      struct unix_transform *t = (void *)(UINT_PTR)params->transform.handle;
@@ -125,7 +134,7 @@ index 03e51cc26c..fd30706f61 100644
  
      TRACE( "transform %p\n", t );
  
-@@ -1674,20 +1736,8 @@ NTSTATUS transform_drain( void *arg )
+@@ -1724,45 +1786,8 @@ NTSTATUS transform_drain( void *arg )
  
      if (!t->draining)
      {
@@ -142,13 +151,38 @@ index 03e51cc26c..fd30706f61 100644
 -            }
 -            t->mpeg_es_size = 0;
 -        }
+-        if (t->parser)
+-        {
+-            uint8_t *parsed_data = NULL;
+-            int parsed_size = 0;
+-
+-            /* The parser holds the last access unit until it sees the start of the next
+-             * one: flush it, or the last frame of the stream is never decoded. */
+-            av_parser_parse2( t->parser, t->avctx, &parsed_data, &parsed_size, NULL, 0,
+-                              AV_NOPTS_VALUE, AV_NOPTS_VALUE, AV_NOPTS_VALUE );
+-            if (parsed_size)
+-            {
+-                av_packet_unref( t->parsed_packet );
+-                if ((ret = av_new_packet( t->parsed_packet, parsed_size )) < 0)
+-                    return STATUS_NO_MEMORY;
+-                memcpy( t->parsed_packet->data, parsed_data, parsed_size );
+-                t->parsed_packet->pts = t->parser->pts;
+-                t->parsed_packet->dts = t->parser->dts;
+-                t->parsed_packet->duration = t->packet->duration;
+-                if ((ret = avcodec_send_packet( t->avctx, t->parsed_packet )) < 0 && ret != AVERROR(EAGAIN))
+-                {
+-                    WARN( "avcodec_send_packet: %d\n", ret );
+-                    return STATUS_UNSUCCESSFUL;
+-                }
+-            }
+-        }
 -        avcodec_send_packet( t->avctx, NULL );
 +        if ((status = send_drain_packets( t )) && status != STATUS_PENDING)
 +            return status;
          t->draining = true;
      }
      return STATUS_SUCCESS;
-@@ -1709,6 +1759,7 @@ NTSTATUS transform_flush( void *arg )
+@@ -1784,6 +1809,7 @@ NTSTATUS transform_flush( void *arg )
      if (t->frame) av_frame_unref( t->frame );
      if (t->packet) av_packet_unref( t->packet );
      if (t->parsed_packet) av_packet_unref( t->parsed_packet );
