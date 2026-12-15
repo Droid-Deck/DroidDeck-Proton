@@ -2,6 +2,29 @@
 
 Newest first. Device = AYANEO Pocket FIT-class Android handheld running DroidDeck (glibc Arch ARM rootfs + Valve's Steam client).
 
+## 2026-12-15
+
+### 11-19 rebase: GE-Proton11-19, Valve 7f082c6b, CachyOS 20261203 (rebase/11-19, CI pending, NOT device-tested)
+- **Why:** user asked to build DroidDeck-Proton on GE-Proton11-19 (2026-12-14 14:01 EST, tag object `37128110` → `ba902cca`), keeping all our own and the team's work, plus the new CachyOS items worth taking. Read-only research first (GE 11-14 → 11-19 delta, our work checked against it, CachyOS 20261015 → 20261203 delta), then the user's "build them".
+- **User's choices (fixed for this build):** keep FEX-2612.1 + `patches/fex`, DXVK v3.2.1 and VKD3D-Proton v3.2 with the shared series (GE's newer FEX `8d41b19f`, DXVK `167f9de1`, VKD3D-Proton `91320c71` not taken); keep d8vk/D7VK opt-in; keep tier 3's Wuthering Waves hack; take CachyOS's futex spin lock series in its own tier for an A/B fps test; no change to Valve's new thread-priority mapping for now (note it for the fps test). Build only: no PR, no merge, no release.
+- **Backup:** `refs/backup/20261215/main-before-11-19` = main `e247a737` (11-14.8), pushed and checked before anything else.
+- **Branch:** `rebase/11-19` off main `e247a737`. `405dded2` merges GE-Proton11-19 `ba902cca`: README ours; Makefile.in both (GE's `.fex-aarch64-post-build` share copy next to our unixlib version files; FEX-2612.1 installs `share/fex-emu/AppConfig` for mingw, so the copy works); protonprep keeps our dxvk/vkd3d-proton `apply_all_in_dir` and takes GE's nested dxbc-spirv reset; FEX/dxvk/vkd3d-proton pins ours; d7vk `74eb356e`, dxvk-nvapi `4fc25a58`, vkd3d `3d463080`, protonfixes `d16426b3` and the proton script's D7VK KnownDLLs step taken (D7VK stays opt-in). `7935714b` leaves out GE's new `patches/vkd3d-proton/0005` and `0006` (the dir must equal the shared series).
+- **Wine:** `banner-proton/11.19` `d234818b` on The412Banner/proton-wine, tags `bp-11.19-tier1..8`:
+  - Tier 1: Valve bleeding-edge `7f082c6b` (+158 on `a47c73f5`).
+  - Tier 2: GE-Proton11-19's wine section run unmodified, one commit per section, 0 failed patches; protocol 938.
+  - Tier 3: the 22 picks of 11.14 (range-diff identical) + 4 from cachyos-11.0-20261203-slr: FSR1 barrier fix + RCAS clamp (pythonlover02), `get_unix_full_path` nameless files, wine.inf regedit (upstream `673e09be`, `8b5e0701`). Not taken: CachyOS's wineserver rbtree pair (upstream `3217449b`/`6a4b4322`) — tier 2 already has the same change as GE `em-fixups/0078` (`a23917f6`); the cherry-pick conflicts.
+  - Tier 4: the futex spin lock series (8: Marc-Aurel Zent ×5, Alexandre Julliard header prerequisites ×3), clean.
+  - Tier 5: our 10 portable fixes (identical) + `e40c8d49` wine.inf: arm64/x86 VC runtime keys under their own names again (Valve `2f1d5923` copy error). `WINE_PROTOCOL_BASE` = `e40c8d49` (no protocol change after it; `make_requests` gives the committed headers).
+  - Tiers 6–8: esync, SD noexec + drive root, GetNativeSystemInfo (identical).
+  - Offscreen-check cache: hand-merged onto GE's `client_surface_update_offscreen(..., present)`; within the interval only the `needs_offscreen_rendering()` answer is reused, so GE's "a present takes the client window" still runs. Default still off (`WINE_OFFSCREEN_CHECK_MS`).
+  - A/B: `banner-proton/11.19-nolock` `78493691` = tier 3 + the same tiers 5–8 + offscreen pair (tags `bp-11.19-nolock-tier5..8`); its diff to `banner-proton/11.19` has the same patch-id as tier 4.
+- **Deferred patches (build time):** 30 apply on both Wine heads with patch(1) as the build runs it, 0 failed, protocol 941, `make_requests` unchanged after the series. Dropped `ntdll-wine-files-not-readonly` (GE has the same fix, `ntdll-dont-report-wine-install-files-as-read-only`, GE `51b454ec`). Rebased: `dirt-telemetry-sendto-closed-socket` (Valve's new `WS2_sendto()` control argument), `winedmo-flush-parser-on-drain` (onto GE `ge-video-rework/0143`, not identical: ours keeps EAGAIN-refused packets; its drain hunk replaces GE's block), `ntdll-skip-listing-case-folding-dir-for-missing-file` (probes `<name>?` before skipping the listing, needed by GE's single-pass reparse lookup). New: `server-bump-protocol-version-for-11-19.patch` (940 → 941; Valve changed the `recv_socket` reply without a bump). `ntdll-futex-entry-pool` applies with fuzz 2 on the spin-lock tree (context line `futex_queues[1024]`; placement checked), clean on nolock.
+- **CI:** tier checks renamed (SD noexec = tier 7, GetNativeSystemInfo = tier 8) and new checks for tier 4 (spin lock) and tier 5 (wine.inf keys); deferred checks: GE's read-only fix, DiRT sendto, the reparse probe, protocol 941. All checks pass on a local run against the trees.
+- **VERSION:** 11-19.1 (test build name, as for 11-14.1); README updated.
+- **Work location:** Pocket FIT proot `/root/scratch/ge1119-build/` (`ddp` worktree, `wine`, `wine-nolock`, `def*` trial trees, job logs `j*.sh.log`, tmux session `ge1119` on the Termux side).
+- **Next:** push Wine branches + tags, push `rebase/11-19` and `rebase/11-19-nolock`, dispatch Verify wine tier 2, Build aarch64 and Build x86_64 (publish=false), check headSha and read the logs. Device test is not part of this job.
+- **Test first on a device (from the research):** an SVE device (Red Magic 12 Pro) FEX game + AIO (Valve reverted the FEX SVE predicate setup), the thread-priority change (AIO per-API, DiRT), Black Ops III (coarse clock now on), NFS Heat / Denuvo / CEF launchers (new ARM64EC unwind table), EA app, MapleStory (GE's read-only fix replaces ours), Burnout Paradise intro (winedmo drain), DiRT Showdown telemetry, a controller game, an SD-card game (reparse/case folding), the x86_64 anti-cheat build; spin lock A/B with the nolock build.
+
 ## 2026-11-24
 
 ### 11-14.1 RELEASED (Latest, user's go)
