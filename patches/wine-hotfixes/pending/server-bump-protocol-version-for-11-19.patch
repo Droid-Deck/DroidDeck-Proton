@@ -1,0 +1,25 @@
+From: The412Banner <the412banner@users.noreply.github.com>
+Subject: [PATCH] server: Bump the protocol version for DroidDeck-Proton 11-19.
+
+Valve's 7f082c6b changed the recv_socket reply (ctrlrecv_options in place
+of padding, ws2_32 IP_RECVECN) without a protocol version bump, so 11-19
+and 11-14.x both report 940 with different reply layouts. A wineserver of
+one and an ntdll of the other (a wineserver left running across a tool
+switch) would then talk past each other. Bump the number so they refuse
+each other instead.
+---
+ include/wine/server_protocol.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 9c46eefd1a8..88a9c28ab9b 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -7566,6 +7566,6 @@ union generic_reply
+     struct release_kept_inproc_sync_reply release_kept_inproc_sync_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 940
++#define SERVER_PROTOCOL_VERSION 941
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
