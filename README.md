@@ -17,45 +17,68 @@ running Windows games through ARM64 Proton with FEX.
 ## What's inside
 
 DroidDeck-Proton is GE-Proton (DXVK, vkd3d-proton, FEX, protonfixes, media stack and the `proton`
-script, unchanged) with Wine built in seven tiers. Each tier is a tag on the Wine branch, so any one of
+script, unchanged) with Wine built in eight tiers. Each tier is a tag on the Wine branch, so any one of
 them can be bisected or turned off on its own.
 
 | Tier | Contents | Tag |
 |---|---|---|
-| 1 | Valve Proton Wine, `bleeding-edge` | `bp-11.14-tier1` |
-| 2 | Everything GE-Proton11-14 applies to Wine | `bp-11.14-tier2` |
-| 3 | CachyOS game fixes GE doesn't already carry | `bp-11.14-tier3` |
-| 4 | Our portable fixes from the Bannerlator layers | `bp-11.14-tier4` |
-| 5 | DroidDeck esync, built in | `bp-11.14-tier5` |
-| 6 | SD card fixes (games on `noexec` storage, drive-root copies) | `bp-11.14-tier6` |
-| 7 | .NET mod loaders on ARM64 (upstream Wine fix, since 11-11.2) | `bp-11.14-tier7` |
+| 1 | Valve Proton Wine, `bleeding-edge` | `bp-11.19-tier1` |
+| 2 | Everything GE-Proton11-19 applies to Wine | `bp-11.19-tier2` |
+| 3 | CachyOS game fixes GE doesn't already carry | `bp-11.19-tier3` |
+| 4 | CachyOS futex spin lock series (new in 11-19.1) | `bp-11.19-tier4` |
+| 5 | Our portable fixes from the Bannerlator layers | `bp-11.19-tier5` |
+| 6 | DroidDeck esync, built in | `bp-11.19-tier6` |
+| 7 | SD card fixes (games on `noexec` storage, drive-root copies) | `bp-11.19-tier7` |
+| 8 | .NET mod loaders on ARM64 (upstream Wine fix, since 11-11.2) | `bp-11.19-tier8` |
 
-Up to 11-10.1 tier 7 was the DirectShow FMV row order fix. GE-Proton11-11 carries the same fix
-(`ge-video-rework/0096`), so it is part of tier 2 now, and tier 7 is a new fix since 11-11.2.
+Up to 11-14.x the tiers were numbered 1–7: the futex spin lock is a new tier 4, so our fixes, esync, the SD card
+fixes and the .NET fix moved up by one. Up to 11-10.1 tier 7 was the DirectShow FMV row order fix. GE-Proton11-11
+carries the same fix (`ge-video-rework/0096`), so it is part of tier 2 now.
 
 Wine source: [`The412Banner/proton-wine`](https://github.com/The412Banner/proton-wine), branch
-`banner-proton/11.14` (the `wine` submodule). Versions and pins: `banner-proton/VERSION` and `banner-proton/PINS`.
+`banner-proton/11.19` (the `wine` submodule). Versions and pins: `banner-proton/VERSION` and `banner-proton/PINS`.
 
 _Formerly Banner-Proton; releases up to 11-7.2 used the old name._
 
 <details>
-<summary><b>Pins (11-14.4)</b></summary>
+<summary><b>Pins (11-19.1)</b></summary>
 
 | Component | Commit |
 |---|---|
-| GE-Proton (`proton-ge-custom` tag `GE-Proton11-14`) | `777d72b4ae50b3121ac46df2a7605bb2d6156840` |
+| GE-Proton (`proton-ge-custom` tag `GE-Proton11-19`) | `ba902ccae8f8a56cce149154490078c8f0b780be` |
 | DXVK (`v3.2.1`, plus `patches/dxvk` = `tools/dxvk/patches` of Droid-Deck/DroidDeck at `DXVK_PATCHES_REF`) | `83247ae03db742faee609d31619a86dcdbfe0a3e` |
 | VKD3D-Proton (`v3.2`, plus `patches/vkd3d-proton` = `tools/vkd3d-proton/patches` of Droid-Deck/DroidDeck at `VKD3D_PATCHES_REF`) | `16ff748bd71a8662ac993fdf66f79370357608c4` |
-| Valve Wine `bleeding-edge` (same as GE, 2026-11-21) | `a47c73f52fd7b2efafc1c560710f3a5099ae51e0` |
+| Valve Wine `bleeding-edge` (same as GE, 2026-12-11) | `7f082c6bc0fefc57c20b6081f65046a22ee8441e` |
 | FEX (`FEX-2612.1`, plus `patches/fex` = `tools/fex/patches` of Droid-Deck/DroidDeck at `FEX_PATCHES_REF`) | `89de358992ff7d14a789010f320d067866d9697d` |
-| CachyOS Wine `cachyos_11.0_20261014/main` (release `cachyos-11.0-20261015-slr`) | `cd14106e4fc0f96006005b07985e49cc1517e9c0` |
+| CachyOS Wine `cachyos_11.0_20261203/main` (release `cachyos-11.0-20261203-slr`; 4 tier 3 picks, tier 4) | `2f5e30a7f25bdfebfff2f224f9aec2787f1b559e` |
+| CachyOS Wine `cachyos_11.0_20261014/main` (release `cachyos-11.0-20261015-slr`; 20 tier 3 picks) | `cd14106e4fc0f96006005b07985e49cc1517e9c0` |
 | CachyOS Wine `cachyos_11.0_20261014/dev` (unreleased; two HID commits in tier 3) | `c3808057d6` |
-| DroidDeck-Proton Wine `banner-proton/11.14` (+ the winex11 offscreen-check cache) | `23ea0b02ace10ef0fe19e34d3ade6c421dce4ff8` |
+| DroidDeck-Proton Wine `banner-proton/11.19` (+ the winex11 offscreen-check cache) | `d234818bb65b8dd15b5225025cc4f38839543b07` |
 
-vkd3d, d7vk (v2.5), dxvk-nvapi (v0.9.3-10), dxvk-igdext, lsteamclient, wineopenxr, protonfixes,
-sbc and piper-phonemize are GE-Proton11-14's pins.
+vkd3d (`3d463080`), d7vk (`74eb356e`), dxvk-nvapi (v0.9.3-28), dxvk-igdext, lsteamclient, wineopenxr, protonfixes
+(`d16426b3`), sbc and piper-phonemize are GE-Proton11-19's pins.
 
-Unreleased: vkd3d-proton reports D3D12 feature level 12_0 on GPUs without Tiled Resources Tier 2
+11-19.1 moves to GE-Proton11-19 (GE-Proton11-15 to 11-19; GE marked 11-15 and 11-18 as bugged: a DXVK shader
+miscompile our DXVK v3.2.1 does not have, and an 11-18 build that missed some of GE's patches) and carries every fix
+of 11-14.8. Kept as on 11-14.8: FEX-2612.1 with `patches/fex`, DXVK v3.2.1 and VKD3D-Proton v3.2 with the shared
+patch series (GE's newer FEX, DXVK and VKD3D-Proton pins and its two new VKD3D-Proton patches are not taken), d8vk
+and D7VK opt-in (`PROTON_DXVK_D3D8=1`, `PROTON_USE_D7VK=1`; GE's new KnownDLLs step for D7VK comes with them), and
+tier 3's Wuthering Waves hack. Tiers 3 and 5–8 are cherry-picked onto `banner-proton/11.19` unchanged (`git
+range-diff` identical). New: four CachyOS picks in tier 3, the futex spin lock as tier 4, and a wine.inf fix in tier
+5 (Valve `2f1d5923` wrote the arm64 and x86 VC runtime keys under `Runtimes\x64`). Changes to our own patches:
+`ntdll-wine-files-not-readonly.patch` is gone, because GE-Proton11-19 has the same MapleStory fix
+(`ntdll-dont-report-wine-install-files-as-read-only`, GE `51b454ec`); `winedmo-flush-parser-on-drain.patch` is rebased
+onto GE's own parser flush on drain (`ge-video-rework/0143`, Alexandre Derumier) and replaces it, since ours also keeps
+packets the decoder refuses for later; `ntdll-skip-listing-case-folding-dir-for-missing-file.patch` now probes for a Wine
+reparse point (`<name>?`) before it skips the folder listing, which GE's single-pass reparse lookup needs;
+`dirt-telemetry-sendto-closed-socket.patch` follows Valve's new `WS2_sendto()` argument; the offscreen-check cache reuses
+only the `needs_offscreen_rendering()` answer within its interval, so GE's new "a present takes the client window" still
+happens. The server protocol is 941 (`server-bump-protocol-version-for-11-19.patch`): Valve changed the `recv_socket`
+reply without a bump, which would have left 11-19 and 11-14.x both at 940. Valve's new Linux thread priority mapping
+(`3c750645`) is unchanged; it can give threads that lower their priority a positive nice value. For an A/B speed test
+the Wine branch `banner-proton/11.19-nolock` is the same Wine without tier 4.
+
+In 11-14.8 (PR #38): vkd3d-proton reports D3D12 feature level 12_0 on GPUs without Tiled Resources Tier 2
 (`patches/vkd3d-proton/0004`). Turnip exposes sparse 2D images only on Adreno 7xx gen3 and newer, so the Adreno 740,
 650 and older stopped at 11_1 and games that ask for a 12_0 adapter (Hades II, Kingdom Come: Deliverance II) refused
 to start. The reported tiled-resources tier is unchanged.
@@ -196,14 +219,34 @@ they were built for, as on Valve's Proton. A loader that starts a 32-bit game su
 <details>
 <summary><b>Tier 2 – GE-Proton</b></summary>
 
-All of GE-Proton's Wine patching at `GE-Proton11-14` (`777d72b4`), applied by GE's own `protonprep`
+All of GE-Proton's Wine patching at `GE-Proton11-19` (`ba902cca`), applied by GE's own `protonprep`
 Wine section on tier 1, one commit per section: configure revert, EM-11 wine-wayland + wineopenxr + EM fixups,
 wine-staging (with GE's exclusions and rebased sets), game patches, hotfixes, pending upstream patches
 and GE's custom patches (FSR, Reflex, OptiScaler, video rework, DS5 haptics, Bluetooth LE, …). Everything
 applied cleanly. The `Verify wine tier 2` workflow re-runs GE's section on tier 1 and checks the result
 matches tier 2 plus its follow-ups.
 
-New in GE-Proton11-13 and its hotfix GE-Proton11-14:
+New in GE-Proton11-15 to GE-Proton11-19:
+- Valve Wine bleeding-edge 2026-12-11: ARM64EC looks up function tables in a cached table of loaded modules, the
+  ARM64EC `SystemFirmwareTableInformation` call checks its buffer first, the FEX SVE predicate setup after signals is
+  reverted, Linux thread priorities follow Windows priorities (nice values), socket ECN/TOS options, VC runtime 14.51,
+  the Steam library's drive root is no longer a reparse point on the game's device
+- ntdll and wineserver: a client reconnects when an exiting wineserver resets the connection, process views in an rb
+  tree (faster map/unmap with many views), DLLs without a relocation table relocated (Atelier Yumia), the EA app's
+  admin-token session fix, Wine's own files not read-only (MapleStory), one directory pass for reparse points, a coarse
+  monotonic clock for Black Ops III when the clock source is not TSC (always on ARM; `WINE_COARSE_MONOTONIC_CLOCK=0`
+  turns it off)
+- controllers: DualSense and DualShock 4 Bluetooth fixes, the joystick of a keyboard ignored
+  (`PROTON_ENABLE_KEYBOARD_GAMEPADS=1` keeps it), XInput no longer blocks on a stale read, opt-in
+  `PROTON_XINPUT_ASYNC_POLL=1`, DirectInput force-feedback offsets (wheels), input lost on focus loss
+- video: MS-MPEG4 and Indeo 3/5 decoders, YVU9, Unity/H.264/seek fixes, VRChat HLS and RTMP streams (FFmpeg crypto,
+  rtmp and rtmps protocols), the H.264 parser flushed on drain (Burnout Paradise; our fix replaces it, see the pins)
+- windowing: about 45 Wine-Wayland patches, X11 fullscreen GL window fixes (pillarboxing, scaled child windows),
+  the Steam overlay inside OpenGL frames on Wayland, message-only windows kept out of activation (The Finals)
+- other: file dialog fixes, RFC 3161 timestamps in wintrust, cookies with only max-age kept (FFXIV launcher),
+  `PROTON_PRELOAD_DLLS`, the 2 GB limit of `GlobalMemoryStatus` with forced large-address-aware
+
+Earlier, in GE-Proton11-13 and its hotfix GE-Proton11-14:
 - Valve Wine bleeding-edge 2026-11-21: ARM64EC and WoW64 x86 AVX state (XState) support, the reply pipe closed
   before the first server request (WineHQ 60663), an fsync alert fd fix, `NtUserPrintWindow` without WM_PRINT,
   time zone updates, Vulkan 1.4.363
@@ -249,18 +292,22 @@ controller XInput fallback no longer rescanning HID devices on every poll, Bluet
 rumble through the fallback, KWin per-monitor HDR state and owned-popup destruction fixes
 (`em-fixups/0071`, `0072`), MonoGame song replay fix (`ge-video-rework/0093`, `0094`).
 
-GE's non-Wine changes arrive through the merge of `GE-Proton11-14`: DXVK v3.1.1-235, VKD3D-Proton v3.1-83,
-vkd3d 2.1-271, DXVK-NVAPI 0.9.3-10, D7VK 2.5, FEX-2611-68, OpenXR SDK 1.1.63, Xalia 0.5.1, the new sbc and
-piper-phonemize components, lsteamclient networking signaling, and Ubisoft Connect closing after the game. Earlier,
-with GE-Proton11-12: DXVK v3.1.1-174, the D7VK DirectDraw/D3D7 rework, VKD3D-Proton 3.1, DXVK-NVAPI 0.9.3, FEX-2610-116.
+GE's non-Wine changes arrive through the merge of `GE-Proton11-19`: vkd3d 2.2-110, DXVK-NVAPI 0.9.3-28, D7VK
+`74eb356e` with two D7VK patches, protonfixes `d16426b3`, FEX's `share/fex-emu` copied into the build, the
+Wayland Steam overlay bridge for OpenGL games, and Ubisoft Connect `uplay://` fixes. Not taken: GE's FEX `8d41b19f`,
+DXVK `167f9de1` and VKD3D-Proton `91320c71` and its patches 0005 and 0006 (we keep FEX-2612.1, DXVK v3.2.1 and
+VKD3D-Proton v3.2 with the shared series). Earlier, with GE-Proton11-14: DXVK v3.1.1-235, VKD3D-Proton v3.1-83,
+OpenXR SDK 1.1.63, Xalia 0.5.1, the sbc and piper-phonemize components; with GE-Proton11-12: the D7VK
+DirectDraw/D3D7 rework.
 
 </details>
 
 <details>
 <summary><b>Tier 3 – CachyOS</b></summary>
 
-Cherry-picked (`-x`) from CachyOS Wine, all still in CachyOS `cd14106e` (release `cachyos-11.0-20261015-slr`),
-carried unchanged from 11-11.11, plus two from CachyOS's unreleased `cachyos_11.0_20261014/dev` (`c3808057d6`):
+Cherry-picked (`-x`) from CachyOS Wine: 20 from CachyOS `cd14106e` (release `cachyos-11.0-20261015-slr`),
+carried unchanged since 11-11.11, two from CachyOS's unreleased `cachyos_11.0_20261014/dev` (`c3808057d6`), and
+four new in 11-19.1 from `2f5e30a7` (release `cachyos-11.0-20261203-slr`):
 
 - ntdll: `WINE_DISABLE_SFN` option (Yakuza 5 cutscenes) – Pedro Nishiyama
 - win32u: opaque webviews for Wuthering Waves – NelloKudo
@@ -277,6 +324,15 @@ carried unchanged from 11-11.11, plus two from CachyOS's unreleased `cachyos_11.
   11824: FL Studio, Genshin Impact / Zenless Zone Zero CN editions) – Michael Nelson (new in 20261015)
 - winebus.sys: an error for IOCTL_HID_GET_STRING when a device has no serial number; hidclass.sys: multi-TLC
   child devices named after the FDO instance id, not the serial number – Ivo Ivanov (from the dev branch, new in 11-12)
+- win32u fshack FSR1: barriers on the FSR image with the right final layout (black screen), RCAS loads clamped to the
+  image – pythonlover02 (new in 11-19.1; only with `WINE_FULLSCREEN_FSR`)
+- ntdll: `get_unix_full_path()` ignores files without a name (WineHQ bug 60781); wine.inf: `.reg` files open with
+  `regedit.exe` without a system32 path (bug 60772) – Alexandre Julliard (upstream, new in 11-19.1)
+
+CachyOS reverted the Wuthering Waves webview hack in 20261203 (`18bec8a5`) and moved the game to a Proton-side fix; the
+hack stays here for now. Not picked in 11-19.1: CachyOS's wineserver rbtree commits (upstream `3217449b`, `6a4b4322`),
+because tier 2 has the same change (GE `em-fixups/0078`); its audio rewrite (PipeWire/mmdevapi hotplug, spatial audio),
+Etaash's Wine-Wayland series, the x86_64-only Unity syscall stack fix and NVIDIA/AMD-only options.
 
 **Not picked:** the dev branch's setupapi "fail `SetupDiGetDeviceInterfaceAlias` instead of aborting" (GE carries the
 same author's full implementation, `proton-ds5-haptic/0102`, Fabian Wosar); its winepipewire/mmdevapi hotplug and USB
@@ -286,12 +342,30 @@ frameless-window change), and CachyOS 20261015's revert of it; CachyOS 20261015'
 reparenting (written against CachyOS's wine-wayland, conflicts with GE's EM-11 tree); x86_64-only code (EAC/EOS syscall
 forwarding); changes that conflict with GE's winedmo video rework; branding/policy defaults (fsync on,
 Windows 11, version string, font smoothing); larger features left for later (winepipewire, futex
-tuning, FSR4/MLFG, kernel-object series, LTO/clang).
+tuning, FSR4/MLFG, kernel-object series, LTO/clang). The futex tuning is tier 4 since 11-19.1.
 
 </details>
 
 <details>
-<summary><b>Tier 4 – Our fixes (Bannerlator layer v14)</b></summary>
+<summary><b>Tier 4 – CachyOS futex spin lock (new in 11-19.1)</b></summary>
+
+Cherry-picked (`-x`) from CachyOS `2f5e30a7`. This is the lock under every SRW lock, critical section, condition
+variable and `WaitOnAddress` of ARM64EC processes:
+
+- adaptive spin (64 spins, then `NtYieldExecution`), 1024 futex queues instead of 256, a mixed hash to pick the queue
+  (in CachyOS since 20261015), acquire/release barriers instead of full ones and `isb` instead of `yield` as the
+  spin pause on ARM (2026-12-11) – Marc-Aurel Zent (CodeWeavers)
+- the upstream WineHQ header commits it needs: `BitScanForward64`/`BitScanReverse64`, `__popcnt`, Interlocked
+  intrinsic defines – Alexandre Julliard
+
+Not upstream WineHQ, Valve or GE. It has its own tier so it can be measured: the Wine branch
+`banner-proton/11.19-nolock` is `banner-proton/11.19` without tier 4 (tiers 5–8 cherry-picked onto tier 3, tags
+`bp-11.19-nolock-tier5..8`).
+
+</details>
+
+<details>
+<summary><b>Tier 5 – Our fixes (Bannerlator layer v14)</b></summary>
 
 - `WINE_FORCE_SSBS` switch on top of Wine MR 12262 (`=0` restores the old behaviour)
 - `WINEVMEMMAXSIZE` (MB): cap a single NtAllocateVirtualMemory (inert when unset)
@@ -303,6 +377,8 @@ tuning, FSR4/MLFG, kernel-object series, LTO/clang).
 - xinput: survive a transient WAIT_FAILED in the update thread
 - win32u: MAX_FONT_HANDLES 5000 → 32768
 - GE game fix `dai_xinput` (Dragon Age: Inquisition controller, SteamGameId 1222690 only)
+- wine.inf: the arm64 and x86 VC runtime keys under their own names again (Valve `2f1d5923` wrote `Runtimes\x64`
+  three times; installers that check `Runtimes\x86` ran the VC++ redistributable again) – new in 11-19.1
 
 **Not carried:** winegstreamer and media fixes that GE's winedmo rework replaces or already covers,
 fixes Valve Wine already has, and everything Android/bionic-specific.
@@ -310,7 +386,7 @@ fixes Valve Wine already has, and everything Android/bionic-specific.
 </details>
 
 <details>
-<summary><b>Tier 5 – DroidDeck esync</b></summary>
+<summary><b>Tier 6 – DroidDeck esync</b></summary>
 
 `droiddeck-esync/patches/valve-11/0001-droiddeck-esync.patch` from
 [Droid-Deck/DroidDeck-Components](https://github.com/Droid-Deck/DroidDeck-Components) `780ab619de`
@@ -324,7 +400,7 @@ request or ntdll.so export changes (CI checks both).
 </details>
 
 <details>
-<summary><b>Tier 6 – SD card fixes (Arihany)</b></summary>
+<summary><b>Tier 7 – SD card fixes (Arihany)</b></summary>
 
 From our Wine 11 port (`proton-wine` `proton_11.0`, `497c384f`), offsets only:
 
@@ -372,11 +448,12 @@ stops with *"sendto failed with error 10038"*; Windows does the same. For these 
 `dlls/ws2_32/socket.c` reports 0 bytes sent for that failure (the executable name is checked once per process). Every
 other game and every other `sendto()` result are unchanged. Same behaviour as
 [DiRTTelemetryErrorFix](https://github.com/RoccoC/DiRTTelemetryErrorFix) by RoccoC, based on Carsten Gottschling's fix.
+Since 11-19.1 the patch follows Valve's new `WS2_sendto()` control-data argument.
 
 </details>
 
 <details>
-<summary><b>Tier 7 – .NET mod loaders on ARM64</b></summary>
+<summary><b>Tier 8 – .NET mod loaders on ARM64</b></summary>
 
 Upstream Wine `c5a96a0b6c` (Brendan Shanks, CodeWeavers; in Wine 11.4), cherry-picked by maxjivi05
 (proton-wine PR #1):
@@ -405,8 +482,9 @@ aarch64 builds.
   the release of that version, which must already exist and be built from the same commit.
 - **Caches** – each group's output is keyed by its sources and skipped when cached; per-group ccache;
   SDK image cache.
-- **CI guards** – Wine protocol and ntdll exports unchanged; tier 6 and 7 fixes and the winedmo row order fix present in source and
-  binaries (trace strings); WoW Forever deferred patch markers after `apply-deferred-game-patches.sh`; no leftover "Banner-Proton" names.
+- **CI guards** – Wine protocol and ntdll exports unchanged; tier 4, 5, 7 and 8 fixes and the winedmo row order fix present in
+  source, tier 7 in the binaries (trace strings); deferred patch markers after `apply-deferred-game-patches.sh`; no leftover
+  "Banner-Proton" names.
 
 Local builds: follow [docs/README.GE-Proton.md](docs/README.GE-Proton.md), using `banner-proton/prep.sh`
 instead of `patches/protonprep-valve-staging.sh` and
@@ -419,7 +497,8 @@ instead of `patches/protonprep-valve-staging.sh` and
 [Valve](https://github.com/ValveSoftware/Proton) (Proton, Wine, Steam Linux Runtime) ·
 [GloriousEggroll](https://github.com/GloriousEggroll/proton-ge-custom) and GE-Proton contributors ·
 [Wine](https://gitlab.winehq.org/wine/wine) and [wine-staging](https://gitlab.winehq.org/wine/wine-staging) developers ·
-[CachyOS](https://github.com/CachyOS/proton-cachyos) · NelloKudo · Etaash Mathamsetty ·
+[CachyOS](https://github.com/CachyOS/proton-cachyos) · NelloKudo · Etaash Mathamsetty · Marc-Aurel Zent (futex spin lock) ·
+pythonlover02 (FSR1 fixes) ·
 Elizabeth Figura (esync, fsync, ntsync) · maxjivi05 / DroidDeck (droiddeck-esync) ·
 Arihany and GameNative (SD card fixes) · Brendan Shanks, utkarshdalal, whatsupbros
 (.NET fix) · arusiasotto (WoW ARM64EC fix) · Fabien Romano (winebus SDL signal fix) · Dmage22 ([FEX-D2](https://github.com/Dmage22/FEX-D2), Blizzard loader fixes) · oldschoola
