@@ -21,12 +21,20 @@ folder of 106 files on an SD card behind Android's storage daemon.
 Skip the listing in both when the directory folds case and the name
 can't be a hashed short name. Case-sensitive directories and names
 shaped like a hashed short name are listed as before.
+
+Rebased on GE-Proton11-19's ntdll-single-pass-reparse-lookup (Vladyslav
+Karpenko), which finds a Wine reparse point stored as '<name>?' in the same
+directory pass. For an 8.3-legal name in a case-folding directory this
+patch skips that pass, so it now first probes '<name>?' with fstatat(),
+as GE's patch does for names that are not 8.3. Without the probe a
+reparse point with an 8.3-legal name was not found on case-folding
+volumes (Android storage, SD cards).
 ---
- dlls/ntdll/unix/file.c | 24 +++++++++++++++++++++---
- 1 file changed, 21 insertions(+), 3 deletions(-)
+ dlls/ntdll/unix/file.c | 39 ++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 36 insertions(+), 3 deletions(-)
 
 diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
-index b9bd131..c9d1071 100644
+index 9001c027403..f4af99088ea 100644
 --- a/dlls/ntdll/unix/file.c
 +++ b/dlls/ntdll/unix/file.c
 @@ -1492,6 +1492,12 @@ static ULONG hash_short_file_name( const WCHAR *name, int length, LPWSTR buffer
@@ -42,7 +50,7 @@ index b9bd131..c9d1071 100644
  /***********************************************************************
   *           match_filename_part
   *
-@@ -2727,13 +2733,22 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
+@@ -2766,13 +2772,22 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
   * Read a single file from a directory by determining whether the file
   * identified by mask exists using stat.
   */
@@ -67,7 +75,7 @@ index b9bd131..c9d1071 100644
  
      TRACE( "found %s\n", debugstr_a(unix_name) );
  
-@@ -2796,7 +2811,8 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
+@@ -2835,7 +2850,8 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
  #ifdef HAVE_GETATTRLIST
              if (!(status = read_directory_data_getattrlist( data, unix_name ))) return status;
  #endif
@@ -77,12 +85,27 @@ index b9bd131..c9d1071 100644
          }
      }
  
-@@ -3192,6 +3208,8 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+@@ -3267,6 +3283,23 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
              close( fd );
          }
          /* fall through to normal handling */
 +        if (!is_hashed_short_name( name, length ) && !get_dir_case_sensitivity( root_fd, unix_name ))
++        {
++            /* the listing below is also where a Wine reparse point ('<name>?') is found */
++            unix_name[pos - 1] = '/';
++            ret = ntdll_wcstoumbs( name, length, unix_name + pos, MAX_DIR_ENTRY_LEN + 1, TRUE );
++            if (ret > 0 && ret < MAX_DIR_ENTRY_LEN)
++            {
++                unix_name[pos + ret] = '?';
++                unix_name[pos + ret + 1] = 0;
++                if (!fstatat( root_fd, unix_name, &st, 0 ))
++                {
++                    *is_reparse = TRUE;
++                    return STATUS_SUCCESS;
++                }
++            }
 +            goto not_found;
++        }
      }
  #endif /* VFAT_IOCTL_READDIR_BOTH */
  
