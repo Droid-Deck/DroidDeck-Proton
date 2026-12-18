@@ -37,6 +37,10 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-treat-syscalls-from-host-code-a
 apply "$root/patches/wine-hotfixes/pending/ntdll-retry-blocking-signals-dropped-by-a-tracer.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-map-pe-header-from-file-under-emulation.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-large-image-pages.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-system-call-writes-into-emulator-protected-pages.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-report-system-call-code-writes-to-the-emulator.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-apply-cross-process-emulator-work-in-syscall-callback.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-notify-the-emulator-of-current-process-writes.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
