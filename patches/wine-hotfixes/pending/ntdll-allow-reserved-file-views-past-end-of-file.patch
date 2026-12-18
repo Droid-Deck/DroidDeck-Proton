@@ -20,10 +20,10 @@ The file must be open for writing; views that fit inside the file and
 mappings without MEM_RESERVE are unchanged.
 ---
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index af21fd5..648842d 100644
+index a3a5005..f30f094 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -1903,8 +1903,39 @@ static BOOL can_copy_for_exec( char *base, size_t size )
+@@ -1889,8 +1889,39 @@ static void unregister_view( struct file_view *view )
   *
   * Deletes a view. virtual_mutex must be held by caller.
   */
@@ -63,7 +63,7 @@ index af21fd5..648842d 100644
      if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
      set_page_vprot( view->base, view->size, 0 );
      if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
-@@ -4398,9 +4429,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3781,9 +3812,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      int unix_handle = -1, needs_close;
      unsigned int vprot, sec_flags;
      struct file_view *view;
@@ -71,11 +71,11 @@ index af21fd5..648842d 100644
      HANDLE shared_file;
      LARGE_INTEGER offset;
      sigset_t sigset;
-+    size_t file_size = 0, map_size;
++    size_t file_size = 0, map_size, tail_start = 0;
  
      switch(protect)
      {
-@@ -4457,7 +4490,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3840,7 +3873,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      if (*size_ptr)
      {
          size = *size_ptr;
@@ -89,16 +89,17 @@ index af21fd5..648842d 100644
      }
      else
      {
-@@ -4477,24 +4515,52 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3860,24 +3898,53 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
  
      if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
  
 +    map_size = size;
-+    if (file_size && ROUND_SIZE( 0, file_size, host_page_mask ) < size)
++    if (file_size && ROUND_SIZE( 0, file_size, page_mask ) < size)
 +    {
 +        int fd;
 +
-+        map_size = ROUND_SIZE( 0, file_size, host_page_mask );
++        tail_start = ROUND_SIZE( 0, file_size, page_mask );
++        map_size = min( ROUND_SIZE( 0, file_size, host_page_mask ), size );
 +        if ((fcntl( unix_handle, F_GETFL ) & O_ACCMODE) != O_RDWR)
 +        {
 +            if (needs_close) close( unix_handle );
@@ -129,12 +130,12 @@ index af21fd5..648842d 100644
      {
 +        if (tail)
 +        {
-+            set_page_vprot_bits( (char *)view->base + map_size, size - map_size, 0, VPROT_COMMITTED );
-+            mprotect_range( (char *)view->base + map_size, size - map_size, 0, 0 );
++            set_page_vprot_bits( (char *)view->base + tail_start, size - tail_start, 0, VPROT_COMMITTED );
++            mprotect_range( (char *)view->base + tail_start, size - tail_start, 0, 0 );
 +        }
          /* file mappings must always be accessible */
 -        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
-+        mprotect_range( view->base, map_size, VPROT_COMMITTED, 0 );
++        mprotect_range( view->base, tail ? tail_start : size, VPROT_COMMITTED, 0 );
  
          SERVER_START_REQ( map_view )
          {
@@ -142,11 +143,11 @@ index af21fd5..648842d 100644
              req->access  = access;
              req->base    = wine_server_client_ptr( view->base );
 -            req->size    = size;
-+            req->size    = file_size ? ROUND_SIZE( 0, file_size, page_mask ) : size;
++            req->size    = tail ? tail_start : size;
              req->start   = offset.QuadPart;
              res = wine_server_call( req );
          }
-@@ -4504,6 +4570,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3887,6 +3954,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
  
      if (NT_SUCCESS(res))
      {
@@ -159,7 +160,7 @@ index af21fd5..648842d 100644
          *addr_ptr = view->base;
          *size_ptr = size;
          VIRTUAL_DEBUG_DUMP_VIEW( view );
-@@ -4512,12 +4584,44 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3895,12 +3968,42 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
  
  done:
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -177,24 +178,22 @@ index af21fd5..648842d 100644
 +static NTSTATUS commit_file_view_tail( struct file_view *view, void *base, SIZE_T size )
 +{
 +    struct file_view_tail *tail = find_file_view_tail( view );
-+    size_t end = (char *)base + size - (char *)view->base;
++    size_t end = min( ROUND_SIZE( 0, (char *)base + size - (char *)view->base, page_mask ), view->size );
 +    size_t start;
 +    struct stat st;
 +    NTSTATUS status;
 +
 +    if (!tail) return STATUS_ALREADY_COMMITTED;
++    if (fstat( tail->fd, &st ) == -1) return STATUS_ACCESS_DENIED;
++    if (st.st_size < tail->offset + (off_t)end && ftruncate( tail->fd, tail->offset + end ) == -1)
++        return errno == ENOSPC ? STATUS_DISK_FULL : STATUS_ACCESS_DENIED;
 +    if (end <= tail->mapped) return STATUS_SUCCESS;
 +    end = min( ROUND_SIZE( 0, end, host_page_mask ), view->size );
 +    start = tail->mapped;
 +
-+    if (fstat( tail->fd, &st ) == -1) return STATUS_ACCESS_DENIED;
-+    if (st.st_size < tail->offset + (off_t)end && ftruncate( tail->fd, tail->offset + end ) == -1)
-+        return errno == ENOSPC ? STATUS_DISK_FULL : STATUS_ACCESS_DENIED;
-+
 +    status = map_file_into_view( view, tail->fd, start, end - start, tail->offset + start,
 +                                 view->protect, FALSE, FALSE );
 +    if (status) return status;
-+    set_page_vprot_bits( (char *)view->base + start, end - start, VPROT_COMMITTED, 0 );
 +    mprotect_range( (char *)view->base + start, end - start, 0, 0 );
 +    tail->mapped = end;
 +    return STATUS_SUCCESS;
@@ -204,7 +203,7 @@ index af21fd5..648842d 100644
  /* allocate some space for the virtual heap, if possible from a reserved area */
  static void *alloc_virtual_heap( SIZE_T size )
  {
-@@ -6219,7 +6323,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -5582,7 +5685,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
      else  /* commit the pages */
      {
          if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
