@@ -101,6 +101,11 @@ between processes, can be dropped instead of swapped, and survive between sessio
 be mapped executable. When adding execute permission fails on written file pages, only those pages move to anonymous
 memory.
 
+`patches/wine-hotfixes/pending/ntdll-allow-reserved-file-views-past-end-of-file.patch`: Windows lets a MEM_RESERVE view
+of a data file section reach past the end of the file, leaving the extra pages reserved, and committing them grows the
+file. Wine refused the view, so every LMDB database opened for writing failed with "Access denied" and programs that keep
+caches in LMDB rebuilt them on every start. The file part is now mapped and the rest reserved until it is committed.
+
 11-14.4 is 11-14.2 plus an x86_64 build and the Wine fixes it needs (PR #51, PR #52). 11-14.3 was only ever a
 prerelease of the ARM64 archive. Each release now carries
 `DroidDeck-Proton-<version>-x86_64.tar.gz` next to the ARM64 archive, built from the same commit, for programs whose
@@ -503,7 +508,7 @@ Elizabeth Figura (esync, fsync, ntsync) · maxjivi05 / DroidDeck (droiddeck-esyn
 Arihany and GameNative (SD card fixes) · Brendan Shanks, utkarshdalal, whatsupbros
 (.NET fix) · arusiasotto (WoW ARM64EC fix) · Fabien Romano (winebus SDL signal fix) · Dmage22 ([FEX-D2](https://github.com/Dmage22/FEX-D2), Blizzard loader fixes) · oldschoola
 ([linux_maplestory](https://github.com/oldschoola/linux_maplestory), MapleStory research) · TimmyTurner51
-([fh6-wine-fex](https://github.com/TimmyTurner51/fh6-wine-fex), ARM64X import thunk research) · FEX-Emu, DXVK, vkd3d-proton, dxvk-nvapi, d7vk and every
+([fh6-wine-fex](https://github.com/TimmyTurner51/fh6-wine-fex), ARM64X import thunk research) · Jason A. Donenfeld (oversized MEM_RESERVE view research) · FEX-Emu, DXVK, vkd3d-proton, dxvk-nvapi, d7vk and every
 patch author named in the commit history.
 
 ## License
