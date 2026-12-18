@@ -20,10 +20,18 @@ The file must be open for writing; views that fit inside the file and
 mappings without MEM_RESERVE are unchanged.
 ---
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index a3a5005..f30f094 100644
+index a3a5005..785dd4b 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -1889,8 +1889,39 @@ static void unregister_view( struct file_view *view )
+@@ -35,6 +35,7 @@
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
++#include <sys/file.h>
+ #include <sys/mman.h>
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_SYSINFO_H
+@@ -1889,8 +1890,39 @@ static void unregister_view( struct file_view *view )
   *
   * Deletes a view. virtual_mutex must be held by caller.
   */
@@ -63,7 +71,7 @@ index a3a5005..f30f094 100644
      if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
      set_page_vprot( view->base, view->size, 0 );
      if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
-@@ -3781,9 +3812,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3781,9 +3813,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      int unix_handle = -1, needs_close;
      unsigned int vprot, sec_flags;
      struct file_view *view;
@@ -75,7 +83,7 @@ index a3a5005..f30f094 100644
  
      switch(protect)
      {
-@@ -3840,7 +3873,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3840,7 +3874,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      if (*size_ptr)
      {
          size = *size_ptr;
@@ -89,7 +97,7 @@ index a3a5005..f30f094 100644
      }
      else
      {
-@@ -3860,24 +3898,53 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3860,24 +3899,53 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
  
      if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
  
@@ -147,7 +155,7 @@ index a3a5005..f30f094 100644
              req->start   = offset.QuadPart;
              res = wine_server_call( req );
          }
-@@ -3887,6 +3954,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3887,6 +3955,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
  
      if (NT_SUCCESS(res))
      {
@@ -160,7 +168,7 @@ index a3a5005..f30f094 100644
          *addr_ptr = view->base;
          *size_ptr = size;
          VIRTUAL_DEBUG_DUMP_VIEW( view );
-@@ -3895,12 +3968,42 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3895,12 +3969,51 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
  
  done:
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -175,18 +183,27 @@ index a3a5005..f30f094 100644
  }
  
  
-+static NTSTATUS commit_file_view_tail( struct file_view *view, void *base, SIZE_T size )
++static NTSTATUS commit_file_view_tail( struct file_view *view, void *base, SIZE_T size, ULONG protect )
 +{
 +    struct file_view_tail *tail = find_file_view_tail( view );
 +    size_t end = min( ROUND_SIZE( 0, (char *)base + size - (char *)view->base, page_mask ), view->size );
 +    size_t start;
 +    struct stat st;
++    unsigned int vprot;
++    BYTE access;
 +    NTSTATUS status;
 +
 +    if (!tail) return STATUS_ALREADY_COMMITTED;
-+    if (fstat( tail->fd, &st ) == -1) return STATUS_ACCESS_DENIED;
-+    if (st.st_size < tail->offset + (off_t)end && ftruncate( tail->fd, tail->offset + end ) == -1)
-+        return errno == ENOSPC ? STATUS_DISK_FULL : STATUS_ACCESS_DENIED;
++    if ((status = get_vprot_flags( protect, &vprot, FALSE ))) return status;
++    access = vprot & (VPROT_READ | VPROT_WRITE | VPROT_EXEC);
++    if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
++
++    flock( tail->fd, LOCK_EX );
++    if (fstat( tail->fd, &st ) == -1) status = STATUS_ACCESS_DENIED;
++    else if (st.st_size < tail->offset + (off_t)end && ftruncate( tail->fd, tail->offset + end ) == -1)
++        status = errno == ENOSPC ? STATUS_DISK_FULL : STATUS_ACCESS_DENIED;
++    flock( tail->fd, LOCK_UN );
++    if (status) return status;
 +    if (end <= tail->mapped) return STATUS_SUCCESS;
 +    end = min( ROUND_SIZE( 0, end, host_page_mask ), view->size );
 +    start = tail->mapped;
@@ -203,14 +220,14 @@ index a3a5005..f30f094 100644
  /* allocate some space for the virtual heap, if possible from a reserved area */
  static void *alloc_virtual_heap( SIZE_T size )
  {
-@@ -5582,7 +5685,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -5582,7 +5695,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
      else  /* commit the pages */
      {
          if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
 -        else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
 +        else if (view->protect & SEC_FILE)
 +        {
-+            if (!(status = commit_file_view_tail( view, base, size )))
++            if (!(status = commit_file_view_tail( view, base, size, protect )))
 +                status = set_protection( view, base, size, protect );
 +        }
          else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
