@@ -1,0 +1,132 @@
+Subject: [PATCH] ntdll: Reuse a directory descriptor for deep lookup misses.
+
+On Android shared storage, failed Windows opens repeatedly walk the
+same FUSE prefix for the component, case and reparse checks. Anchor
+the walk below two exact directories and retain the third component
+as a relative name so the case probe can look up its flipped spelling.
+
+Leave direct hits and non-open dispositions alone. Fall back when
+the prefix is unavailable and release the descriptor before resolving
+a reparse point or retrying a descriptor-starved lookup.
+
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3983,6 +3983,45 @@
+         int unix_len, int pos, UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count );
+
+
++#ifdef O_PATH
++/* Keep one directory name before the unresolved suffix for case-fold and short-name probes. */
++static int open_lookup_prefix( int root_fd, char *path, int *pos, int *offset, const WCHAR *name, int len,
++                               unsigned int *skip )
++{
++    char *first = strchr( path + *pos + 1, '/' );
++    char *second = first ? strchr( first + 1, '/' ) : NULL;
++    char *third = second ? strchr( second + 1, '/' ) : NULL;
++    struct stat st;
++    int i, count = 0, fd;
++
++    if (!third || !third[1]) return -1;
++    for (i = 0; i < len; i++)
++        if (name[i] == '\\' && ++count == 3) break;
++    if (i + 1 >= len) return -1;
++
++    *second = 0;
++    fd = openat( root_fd, path, O_PATH | O_DIRECTORY | O_CLOEXEC );
++    *second = '/';
++    if (fd == -1) return -1;
++
++    *third = 0;
++    if (fstatat( fd, second + 1, &st, 0 ) || !S_ISDIR( st.st_mode ))
++    {
++        close( fd );
++        fd = -1;
++    }
++    else
++    {
++        *pos = third - path;
++        *offset = second + 1 - path;
++        *skip = i + 1;
++    }
++    *third = '/';
++    return fd;
++}
++#endif
++
++
+ /******************************************************************************
+  *           lookup_unix_name
+  *
+@@ -3996,7 +4035,8 @@
+     const WCHAR *name = attr->ObjectName->Buffer + nt_pos;
+     unsigned int name_len = (attr->ObjectName->Length / sizeof(WCHAR)) - nt_pos;
+     NTSTATUS status;
+-    int ret;
++    int ret, dir_fd = -1, offset = 0;
++    BOOLEAN missing = FALSE;
+     struct stat st;
+     char *unix_name = *buffer;
+     const WCHAR *ptr, *end;
+@@ -4041,6 +4081,7 @@
+             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
+             return STATUS_SUCCESS;
+         }
++        missing = errno == ENOENT;
+     }
+
+     if (!name_len)  /* empty name -> drive root doesn't exist */
+@@ -4058,6 +4099,19 @@
+     }
+     if (skip_search && strcasestr(unix_name, skip_search) && disposition == FILE_OPEN)
+         return STATUS_OBJECT_NAME_NOT_FOUND;
++
++    if (missing && !is_unix && disposition == FILE_OPEN)
++    {
++#ifdef O_PATH
++        unsigned int skip = 0;
++
++        dir_fd = open_lookup_prefix( root_fd, unix_name, &pos, &offset, name, name_len, &skip );
++        nt_pos += skip;
++        name_len -= skip;
++        name += skip;
++#endif
++    }
++
+     /* now do it component by component */
+
+     while (name_len)
+@@ -4077,11 +4131,25 @@
+         {
+             char *new_name;
+             unix_len += 2 * MAX_DIR_ENTRY_LEN;
+-            if (!(new_name = realloc( unix_name, unix_len ))) return STATUS_NO_MEMORY;
++            if (!(new_name = realloc( unix_name, unix_len )))
++            {
++                status = STATUS_NO_MEMORY;
++                break;
++            }
+             unix_name = *buffer = new_name;
+         }
+
+-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &is_reparse );
++        status = find_file_in_dir( dir_fd == -1 ? root_fd : dir_fd, unix_name + offset, pos - offset,
++                                   name, end - name, is_unix, &is_reparse );
++
++        if (dir_fd != -1 && (status == STATUS_TOO_MANY_OPENED_FILES || is_reparse))
++        {
++            close( dir_fd );
++            dir_fd = -1;
++            offset = 0;
++            if (status == STATUS_TOO_MANY_OPENED_FILES)
++                status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &is_reparse );
++        }
+
+         /* try to resolve it as a reparse point */
+         if (status == STATUS_SUCCESS && is_reparse && (name_len || !open_reparse))
+@@ -4133,6 +4201,7 @@
+         name = next;
+     }
+
++    if (dir_fd != -1) close( dir_fd );
+     return status;
+ }
