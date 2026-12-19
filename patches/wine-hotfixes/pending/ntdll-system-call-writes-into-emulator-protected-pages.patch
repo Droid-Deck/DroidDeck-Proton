@@ -33,7 +33,7 @@ index fe0c0cb..46d13f0 100644
  extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
  extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 785dd4b..2987deb 100644
+index 785dd4b..4da2b19 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -265,6 +265,7 @@ struct file_view
@@ -58,7 +58,7 @@ index 785dd4b..2987deb 100644
      }
      else
      {
-@@ -5127,6 +5135,73 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+@@ -5127,6 +5135,78 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
  }
  
  
@@ -120,8 +120,13 @@ index 785dd4b..2987deb 100644
 +            !(vprot & (VPROT_WRITE | VPROT_WRITECOPY | VPROT_GUARD)) &&
 +            (!is_view_valloc( view ) || (vprot & VPROT_TRAPPED_WRITE)))
 +        {
-+            set_page_vprot_bits( page, host_page_size, VPROT_WRITE, is_view_valloc( view ) ? VPROT_TRAPPED_WRITE : 0 );
-+            ret = !mprotect_range( page, host_page_size, 0, 0 );
++            BYTE trapped = is_view_valloc( view ) ? vprot & VPROT_TRAPPED_WRITE : 0;
++            set_page_vprot_bits( page, host_page_size, VPROT_WRITE, trapped );
++            if (!(ret = !mprotect_range( page, host_page_size, 0, 0 )))
++            {
++                set_page_vprot_bits( page, host_page_size, trapped, VPROT_WRITE );
++                mprotect_range( page, host_page_size, 0, 0 );
++            }
 +        }
 +    }
 +    mutex_unlock( &virtual_mutex );
@@ -132,7 +137,7 @@ index 785dd4b..2987deb 100644
  /***********************************************************************
   *           virtual_setup_exception
   */
-@@ -6258,7 +6333,8 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+@@ -6258,7 +6338,8 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
          BYTE vprot;
  
          info->AllocationBase = alloc_base;
