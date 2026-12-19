@@ -16,12 +16,12 @@ and a system call writing into a trapped page gets write access back and
 reports the write to the emulator. Keep the guess for emulators that do not
 use the information class.
 ---
- dlls/ntdll/unix/virtual.c | 139 ++++++++++++++++++++++++++++++++++++--
+ dlls/ntdll/unix/virtual.c | 154 ++++++++++++++++++++++++++++++++++++--
  include/winternl.h        |   3 +
- 2 files changed, 137 insertions(+), 5 deletions(-)
+ 2 files changed, 152 insertions(+), 5 deletions(-)
 
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 69ce283ff1..64839b1cb7 100644
+index 69ce283ff1..58d3be62c7 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -359,6 +359,7 @@ static const size_t pages_vprot_shift = 20;
@@ -32,11 +32,12 @@ index 69ce283ff1..64839b1cb7 100644
  #else  /* on 32-bit we use a simple array with one byte per page */
  static BYTE *pages_vprot;
  #endif
-@@ -1345,6 +1346,59 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+@@ -1345,6 +1346,66 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
      return size;
  }
  
 +static BOOL emulator_write_traps;
++static int get_unix_prot( BYTE vprot );
 +
 +
 +static BOOL set_page_write_trap( const void *addr, size_t size, BYTE trap )
@@ -75,14 +76,20 @@ index 69ce283ff1..64839b1cb7 100644
 +static BOOL is_host_page_write_trapped( const void *addr )
 +{
 +#ifdef _WIN64
-+    size_t i, idx = (size_t)ROUND_ADDR( addr, host_page_mask ) >> page_shift;
++    const char *base = ROUND_ADDR( addr, host_page_mask );
++    size_t i, idx = (size_t)base >> page_shift;
++    BOOL trapped = FALSE;
 +    const BYTE *ptr;
 +
 +    if (!pages_write_trap || (idx >> pages_vprot_shift) >= pages_vprot_size) return FALSE;
 +    if (!(ptr = pages_write_trap[idx >> pages_vprot_shift])) return FALSE;
 +    ptr += idx & pages_vprot_mask;
-+    for (i = 0; i < host_page_size / page_size; i++) if (!ptr[i]) return FALSE;
-+    return TRUE;
++    for (i = 0; i < host_page_size / page_size; i++)
++    {
++        if (ptr[i]) trapped = TRUE;
++        else if (get_unix_prot( get_page_vprot( base + i * page_size ) ) & PROT_WRITE) return FALSE;
++    }
++    return trapped;
 +#else
 +    return FALSE;
 +#endif
@@ -92,7 +99,7 @@ index 69ce283ff1..64839b1cb7 100644
  /***********************************************************************
   *           set_page_vprot
   *
-@@ -1355,6 +1409,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
+@@ -1355,6 +1416,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
      size_t idx = (size_t)addr >> page_shift;
      size_t end = ((size_t)addr + size + page_mask) >> page_shift;
  
@@ -100,7 +107,7 @@ index 69ce283ff1..64839b1cb7 100644
  #ifdef _WIN64
      while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
      {
-@@ -1544,6 +1599,15 @@ static int get_unix_prot( BYTE vprot )
+@@ -1544,6 +1606,15 @@ static int get_unix_prot( BYTE vprot )
  }
  
  
@@ -116,7 +123,7 @@ index 69ce283ff1..64839b1cb7 100644
  /***********************************************************************
   *           dump_view
   */
-@@ -2279,11 +2343,11 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+@@ -2279,11 +2350,11 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
      size = ROUND_SIZE( base, size, host_page_mask );
  
      vprot = get_host_page_vprot( addr );
@@ -130,7 +137,7 @@ index 69ce283ff1..64839b1cb7 100644
          if (next == prot) continue;
          if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
          addr += count * host_page_size;
-@@ -2301,6 +2365,7 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+@@ -2301,6 +2372,7 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
   */
  static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
  {
@@ -138,7 +145,7 @@ index 69ce283ff1..64839b1cb7 100644
      if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
      {
          /* each page may need different protections depending on write watch flag */
-@@ -2337,7 +2402,7 @@ static CROSS_PROCESS_WORK_LIST *emulator_work_list(void)
+@@ -2337,7 +2409,7 @@ static CROSS_PROCESS_WORK_LIST *emulator_work_list(void)
  
  static BOOL emulator_traps_code_writes(void)
  {
@@ -147,7 +154,7 @@ index 69ce283ff1..64839b1cb7 100644
  }
  
  
-@@ -5765,14 +5830,14 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+@@ -5765,14 +5837,14 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
              }
          }
          /* ignore fault if page is writable now */
@@ -164,7 +171,7 @@ index 69ce283ff1..64839b1cb7 100644
           err == EXCEPTION_EXECUTE_FAULT ? (get_unix_prot( vprot ) & PROT_EXEC) : (get_unix_prot( vprot ) & PROT_READ)) &&
          host_allows_access( page, err ))
          ret = STATUS_SUCCESS;
-@@ -5861,6 +5926,16 @@ static void queue_emulated_code_write( void *addr, SIZE_T size )
+@@ -5861,6 +5933,16 @@ static void queue_emulated_code_write( void *addr, SIZE_T size )
  }
  
  
@@ -181,7 +188,7 @@ index 69ce283ff1..64839b1cb7 100644
  /***********************************************************************
   *           virtual_handle_emulated_code_write
   *
-@@ -5877,6 +5952,14 @@ BOOL virtual_handle_emulated_code_write( void *addr )
+@@ -5877,6 +5959,14 @@ BOOL virtual_handle_emulated_code_write( void *addr )
      BOOL ret = FALSE;
      BYTE vprot;
  
@@ -196,7 +203,7 @@ index 69ce283ff1..64839b1cb7 100644
      if (!emulator_traps_code_writes()) return FALSE;
  
      mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
-@@ -5971,6 +6054,7 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
+@@ -5971,6 +6061,7 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
          if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
          if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
              return STATUS_INVALID_USER_BUFFER;
@@ -204,7 +211,7 @@ index 69ce283ff1..64839b1cb7 100644
      }
      if (*has_write_watch)
          mprotect_range( addr, size, 0, VPROT_WRITEWATCH );  /* temporarily enable write access */
-@@ -8350,6 +8434,43 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
+@@ -8350,6 +8441,51 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
      return ret;
  }
  
@@ -234,10 +241,18 @@ index 69ce283ff1..64839b1cb7 100644
 +            chunk_end = min( end, (char *)view->base + view->size );
 +            if (!set_page_write_trap( base, chunk_end - base, trap ))
 +            {
++                set_page_write_trap( base, chunk_end - base, 0 );
++                mprotect_range( base, chunk_end - base, 0, 0 );
 +                ret = STATUS_NO_MEMORY;
 +                break;
 +            }
-+            mprotect_range( base, chunk_end - base, 0, 0 );
++            if (mprotect_range( base, chunk_end - base, 0, 0 ))
++            {
++                ret = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
++                set_page_write_trap( base, chunk_end - base, 0 );
++                mprotect_range( base, chunk_end - base, 0, 0 );
++                break;
++            }
 +            base = chunk_end;
 +        }
 +    }
@@ -248,7 +263,7 @@ index 69ce283ff1..64839b1cb7 100644
  /***********************************************************************
   *           NtSetInformationVirtualMemory   (NTDLL.@)
   *           ZwSetInformationVirtualMemory   (NTDLL.@)
-@@ -8379,6 +8500,14 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
+@@ -8379,6 +8515,14 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
          if (!count) return STATUS_INVALID_PARAMETER_3;
          return set_dirty_state_information( count, addresses );
  
