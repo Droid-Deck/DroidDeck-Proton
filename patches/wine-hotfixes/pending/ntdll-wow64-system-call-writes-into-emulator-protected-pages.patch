@@ -5,7 +5,20 @@ A software WoW64 CPU write-protects the RWX pages it translated x86 code from,
 the same way an ARM64EC emulator does. Apply the same fault handling to WoW64
 processes whose CPU is software, and report the write through the WoW64
 cross-process work list so the emulator drops its translations of the page.
+Process the work list again when the system call returns, so the guest
+cannot run a stale translation of the page before its next system call.
 ---
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -1061,6 +1061,7 @@ NTSTATUS WINAPI Wow64SystemServiceEx( UINT num, UINT *args )
+     }
+     status = wow64_syscall( args, table->ServiceTable[id] );
+     free_temp_data();
++    Wow64ProcessPendingCrossProcessItems();
+     return status;
+ }
+ 
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
 index 3e9c79d..6da339b 100644
 --- a/dlls/ntdll/unix/virtual.c
