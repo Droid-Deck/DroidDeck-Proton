@@ -33,10 +33,32 @@ index fe0c0cb..46d13f0 100644
  extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
  extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 6b3bd34..938ada1 100644
+index 785dd4b..2987deb 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -5011,6 +5011,72 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+@@ -265,6 +265,7 @@ struct file_view
+ #define VPROT_COMMITTED  0x20
+ #define VPROT_WRITEWATCH 0x40
+ #define VPROT_COPIED     0x80
++#define VPROT_TRAPPED_WRITE VPROT_COPIED
+ /* per-mapping protection flags */
+ #define VPROT_ARM64EC          0x0100  /* view may contain ARM64EC code */
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+@@ -2141,6 +2142,13 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+     if (is_view_valloc( view ))
+     {
+         if (vprot & VPROT_WRITECOPY) return STATUS_INVALID_PAGE_PROTECTION;
++        if (is_arm64ec() && (vprot & VPROT_EXEC) && !(vprot & VPROT_WRITE))
++        {
++            BYTE old;
++            if (get_vprot_range_size( base, size, VPROT_WRITE | VPROT_EXEC, &old ) >= size &&
++                (old & (VPROT_WRITE | VPROT_EXEC)) == (VPROT_WRITE | VPROT_EXEC))
++                vprot |= VPROT_TRAPPED_WRITE;
++        }
+     }
+     else
+     {
+@@ -5127,6 +5135,73 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
  }
  
  
@@ -95,9 +117,10 @@ index 6b3bd34..938ada1 100644
 +    {
 +        vprot = get_host_page_vprot( page );
 +        if ((vprot & VPROT_COMMITTED) && (vprot & VPROT_EXEC) && (vprot & VPROT_READ) &&
-+            !(vprot & (VPROT_WRITE | VPROT_WRITECOPY | VPROT_GUARD)))
++            !(vprot & (VPROT_WRITE | VPROT_WRITECOPY | VPROT_GUARD)) &&
++            (!is_view_valloc( view ) || (vprot & VPROT_TRAPPED_WRITE)))
 +        {
-+            set_page_vprot_bits( page, host_page_size, VPROT_WRITE, 0 );
++            set_page_vprot_bits( page, host_page_size, VPROT_WRITE, is_view_valloc( view ) ? VPROT_TRAPPED_WRITE : 0 );
 +            ret = !mprotect_range( page, host_page_size, 0, 0 );
 +        }
 +    }
@@ -109,3 +132,13 @@ index 6b3bd34..938ada1 100644
  /***********************************************************************
   *           virtual_setup_exception
   */
+@@ -6258,7 +6333,8 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+         BYTE vprot;
+ 
+         info->AllocationBase = alloc_base;
+-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
++        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot,
++                                                is_view_valloc( view ) ? ~(VPROT_WRITEWATCH | VPROT_TRAPPED_WRITE) : ~VPROT_WRITEWATCH );
+         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
+         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
+         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
