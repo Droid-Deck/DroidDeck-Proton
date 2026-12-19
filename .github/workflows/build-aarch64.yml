@@ -318,6 +318,9 @@ jobs:
           has dlls/ntdll/unix/signal_x86_64.c "native_syscall_retry( ucontext );" 2
           has dlls/ntdll/unix/signal_x86_64.c "else RIP_sig(ucontext) = (ULONG_PTR)native_syscall_teb;"
           has dlls/ntdll/unix/virtual.c "BOOL virtual_is_view_address( const void *addr )"
+          has dlls/ntdll/unix/virtual.c "static NTSTATUS commit_file_view_tail( struct file_view *view, void *base, SIZE_T size, ULONG protect )"
+          has dlls/ntdll/unix/virtual.c "if (!(status = commit_file_view_tail( view, base, size, protect )))"
+          has dlls/ntdll/unix/virtual.c "if (!(alloc_type & MEM_RESERVE) || (alloc_type & MEM_REPLACE_PLACEHOLDER))"
           exit $fail
 
   verify:
