@@ -1,0 +1,189 @@
+Subject: [PATCH] winebus: Wait for input changes while no joystick is attached.
+
+Without a video window SDL2 checks for events every millisecond.
+Use the existing ten millisecond effects deadline for an empty Linux
+bus with udev disabled. Also wake on evdev or hidraw directory changes.
+Keep SDL's original wait for enumerated or active controllers and as
+the fallback when a directory cannot be watched.
+
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+index 844859f..2efcd75 100644
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -32,6 +32,11 @@
+ #include <unistd.h>
+ #include <sys/types.h>
+ #include <dlfcn.h>
++#if defined(__linux__) && defined(HAVE_SYS_INOTIFY_H)
++# include <poll.h>
++# include <sys/inotify.h>
++# define HAVE_SDL_HOTPLUG_WAIT
++#endif
+ #ifdef HAVE_SDL_H
+ # include <SDL.h>
+ #endif
+@@ -66,6 +71,7 @@ static BOOL steam_input_enabled;
+
+ static void *sdl_handle = NULL;
+ static UINT quit_event = -1;
++static pthread_mutex_t quit_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static struct list event_queue = LIST_INIT(event_queue);
+ static struct list device_list = LIST_INIT(device_list);
+
+@@ -81,6 +87,11 @@ MAKE_FUNCPTR(SDL_JoystickName);
+ MAKE_FUNCPTR(SDL_JoystickNumAxes);
+ MAKE_FUNCPTR(SDL_JoystickOpen);
+ MAKE_FUNCPTR(SDL_WaitEventTimeout);
++#ifdef HAVE_SDL_HOTPLUG_WAIT
++MAKE_FUNCPTR(SDL_NumJoysticks);
++MAKE_FUNCPTR(SDL_PumpEvents);
++MAKE_FUNCPTR(SDL_PeepEvents);
++#endif
+ MAKE_FUNCPTR(SDL_JoystickNumButtons);
+ MAKE_FUNCPTR(SDL_JoystickNumBalls);
+ MAKE_FUNCPTR(SDL_JoystickNumHats);
+@@ -1289,6 +1300,85 @@ static void process_device_event(SDL_Event *event)
+     pthread_mutex_unlock(&sdl_cs);
+ }
+
++#ifdef HAVE_SDL_HOTPLUG_WAIT
++static int hotplug_fd = -1, input_watch = -1;
++
++static void init_hotplug_wait(void)
++{
++    const char *disable_udev = getenv("SDL_JOYSTICK_DISABLE_UDEV");
++    unsigned int mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
++
++    if (!disable_udev || strcmp(disable_udev, "1")) return;
++    if (!(pSDL_NumJoysticks = dlsym(sdl_handle, "SDL_NumJoysticks")) ||
++        !(pSDL_PumpEvents = dlsym(sdl_handle, "SDL_PumpEvents")) ||
++        !(pSDL_PeepEvents = dlsym(sdl_handle, "SDL_PeepEvents"))) return;
++
++    if ((hotplug_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK)) < 0) return;
++    if ((input_watch = inotify_add_watch(hotplug_fd, "/dev/input", mask)) < 0 ||
++        inotify_add_watch(hotplug_fd, "/dev", mask) < 0)
++    {
++        close(hotplug_fd);
++        hotplug_fd = -1;
++    }
++}
++
++static BOOL wait_for_hotplug(void)
++{
++    struct pollfd fd = {hotplug_fd, POLLIN};
++    union { struct inotify_event event; char data[4096]; } buf;
++    struct inotify_event *event;
++    ssize_t size, pos;
++    int ret;
++
++    if (!(ret = poll(&fd, 1, 10))) return TRUE;
++    if (ret < 0) return errno == EINTR;
++    if (fd.revents != POLLIN) return FALSE;
++    if ((size = read(fd.fd, buf.data, sizeof(buf))) < 0) return errno == EINTR || errno == EAGAIN;
++    for (pos = 0; pos < size; pos += sizeof(*event) + event->len)
++    {
++        event = (struct inotify_event *)(buf.data + pos);
++        if (event->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_Q_OVERFLOW | IN_UNMOUNT)) return FALSE;
++    }
++    return size != 0;
++}
++#endif
++
++static int wait_for_sdl_event(SDL_Event *event)
++{
++#ifdef HAVE_SDL_HOTPLUG_WAIT
++    BOOL empty;
++    int ret;
++
++    if (hotplug_fd >= 0)
++    {
++        pthread_mutex_lock(&sdl_cs);
++        empty = list_empty(&device_list);
++        pthread_mutex_unlock(&sdl_cs);
++        if (empty && !pSDL_NumJoysticks())
++        {
++            /* With no video backend SDL2 pumps input every millisecond even without a joystick.
++             * Keep SDL in charge of discovery and wake it on the same evdev and hidraw changes. */
++            pSDL_PumpEvents();
++            ret = pSDL_PeepEvents(event, 1, SDL_GETEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
++            if (ret > 0) return 1;
++            if (!ret && !pSDL_NumJoysticks())
++            {
++                if (!wait_for_hotplug())
++                {
++                    pthread_mutex_lock(&quit_mutex);
++                    close(hotplug_fd);
++                    hotplug_fd = -1;
++                    pthread_mutex_unlock(&quit_mutex);
++                }
++                event->type = 0;
++                return 0;
++            }
++        }
++    }
++#endif
++    return pSDL_WaitEventTimeout(event, 10);
++}
++
+ NTSTATUS sdl_bus_init(void *args)
+ {
+     const char *mapping;
+@@ -1412,6 +1502,9 @@ NTSTATUS sdl_bus_init(void *args)
+         }
+     }
+
++#ifdef HAVE_SDL_HOTPLUG_WAIT
++    init_hotplug_wait();
++#endif
+     return STATUS_SUCCESS;
+
+ failed:
+@@ -1431,31 +1524,41 @@ NTSTATUS sdl_bus_wait(void *args)
+     do
+     {
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
++        if (wait_for_sdl_event(&event) != 0) process_device_event(&event);
+         else check_all_devices_effects_state();
+     } while (event.type != quit_event);
+
+     TRACE("SDL main loop exiting\n");
+     bus_event_queue_destroy(&event_queue);
++    pthread_mutex_lock(&quit_mutex);
++#ifdef HAVE_SDL_HOTPLUG_WAIT
++    if (hotplug_fd >= 0) close(hotplug_fd);
++    hotplug_fd = -1;
++#endif
+     dlclose(sdl_handle);
+     sdl_handle = NULL;
++    pthread_mutex_unlock(&quit_mutex);
+     return STATUS_SUCCESS;
+ }
+
+ NTSTATUS sdl_bus_stop(void *args)
+ {
+     SDL_Event event;
+-
+-    if (!sdl_handle) return STATUS_SUCCESS;
++    NTSTATUS status = STATUS_SUCCESS;
+
+     event.type = quit_event;
+-    if (pSDL_PushEvent(&event) != 1)
++    pthread_mutex_lock(&quit_mutex);
++    if (sdl_handle && pSDL_PushEvent(&event) != 1)
+     {
+         ERR("error pushing quit event\n");
+-        return STATUS_UNSUCCESSFUL;
++        status = STATUS_UNSUCCESSFUL;
+     }
+-
+-    return STATUS_SUCCESS;
++#ifdef HAVE_SDL_HOTPLUG_WAIT
++    /* Removing the watch queues IN_IGNORED, including when the wait hasn't entered poll yet. */
++    else if (hotplug_fd >= 0) inotify_rm_watch(hotplug_fd, input_watch);
++#endif
++    pthread_mutex_unlock(&quit_mutex);
++    return status;
+ }
+
+ #else
