@@ -265,6 +265,32 @@ def log(msg):
         # warning to stderr isn't going to work any better the second time
         pass
 
+def path_is_inside(path, dir_id, known):
+    """Whether a folder above path has the (st_dev, st_ino) dir_id; known caches answers by folder."""
+    walked = []
+    folder = os.path.dirname(path)
+    while True:
+        if folder in known:
+            result = known[folder]
+            break
+        try:
+            st = os.stat(folder)
+        except OSError:
+            result = False
+            break
+        walked.append(folder)
+        if (st.st_dev, st.st_ino) == dir_id:
+            result = True
+            break
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            result = False
+            break
+        folder = parent
+    for folder in walked:
+        known[folder] = result
+    return result
+
 def file_is_wine_builtin_dll(path):
     if os.path.islink(path):
         contents = os.readlink(path)
@@ -1173,7 +1199,11 @@ class CompatData:
         # library of the same name, or of the old target if we don't ship one.
         builtin_arch_dirs = ('i386-unix', 'i386-windows', 'x86_64-unix', 'x86_64-windows',
                              'aarch64-unix', 'aarch64-windows')
-        own_lib_dir = os.path.realpath(g_proton.lib_dir) + "/"
+        # The links are written with the host path of our install and read back with the guest
+        # path, so the two spellings never match as strings: compare folders by inode instead.
+        own_lib = os.stat(g_proton.lib_dir)
+        own_lib = (own_lib.st_dev, own_lib.st_ino)
+        inside = {}
         replaced = 0
         for dir_, _, files in os.walk(self.prefix_dir + "/drive_c/windows"):
             for file_ in files:
@@ -1181,7 +1211,7 @@ class CompatData:
                 if not os.path.islink(path) or not file_is_wine_builtin_dll(path):
                     continue
                 target = os.path.normpath(os.path.join(dir_, os.readlink(path)))
-                if os.path.realpath(target).startswith(own_lib_dir):
+                if path_is_inside(target, own_lib, inside):
                     continue
                 arch_dir = os.path.basename(os.path.dirname(target))
                 ours = os.path.normpath(os.path.join(g_proton.lib_dir, "wine", arch_dir, os.path.basename(target)))
