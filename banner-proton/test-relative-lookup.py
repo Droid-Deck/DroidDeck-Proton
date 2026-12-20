@@ -28,6 +28,7 @@ void load_case_tables(const char *name)
 
 DRIVER = r'''
 #include "file.c"
+#undef NDEBUG
 #include <assert.h>
 
 extern void load_case_tables(const char *);
