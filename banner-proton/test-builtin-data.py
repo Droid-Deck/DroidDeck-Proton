@@ -18,6 +18,8 @@ DRIVER = r'''
 int __cdecl __wine_dbg_header(enum __wine_debug_class c, struct __wine_debug_channel *ch, const char *s) { return -1; }
 int __cdecl __wine_dbg_output(const char *s) { return 0; }
 
+const char *build_dir;
+const char **dll_paths;
 static int backing, fail_map, mappings;
 
 void *__real_mmap(void *, size_t, int, int, int, off_t);
@@ -36,6 +38,32 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
         mappings++;
     }
     return __real_mmap(addr, len, prot, flags, fd, off);
+}
+
+static void check_location(void)
+{
+    const char *paths[] = {NULL, NULL};
+    struct stat st;
+
+    assert(!fstat(backing, &st));
+    assert(!builtin_data_file(&st));
+    dll_paths = paths;
+    assert(!builtin_data_file(&st));
+    paths[0] = "missing";
+    assert(!builtin_data_file(&st));
+    paths[0] = ".";
+    build_dir = ".";
+    assert(!builtin_data_file(&st));
+    build_dir = NULL;
+    assert(builtin_data_file(&st));
+    st.st_dev ^= 1;
+    assert(!builtin_data_file(&st));
+    st.st_dev ^= 1;
+    st.st_size = IMAGE_CACHE_MIN_SIZE;
+    assert(!builtin_data_file(&st));
+    st.st_size--;
+    assert(builtin_data_file(&st));
+    dll_paths = NULL;
 }
 
 static void exercise(size_t size)
@@ -113,6 +141,7 @@ int main(void)
 {
     backing = open("data", O_RDWR | O_CREAT | O_EXCL, 0600);
     assert(backing >= 0);
+    check_location();
     exercise(4096);
     exercise(16384);
     exercise(65536);
