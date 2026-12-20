@@ -1,0 +1,297 @@
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sat, 19 Dec 2026 11:49:22 -0500
+Subject: [PATCH] ntdll: Let the emulator write-protect code pages without
+ changing their protection.
+
+An ARM64EC or software WoW64 emulator removes write access from the RWX
+pages it translated code from, so that it notices self-modifying code. It
+did so with NtProtectVirtualMemory, and ntdll guessed from RWX to RX
+protection changes which pages were trapped, so a system call writing into
+a page the process itself made read-only succeeded where Windows fails it.
+
+Add a Wine information class to NtSetInformationVirtualMemory that removes
+or restores only the host write access of a range. The protection the
+process set is kept, a protection change by the process drops the trap,
+and a system call writing into a trapped page gets write access back and
+reports the write to the emulator. Keep the guess for emulators that do not
+use the information class.
+---
+ dlls/ntdll/unix/virtual.c | 154 ++++++++++++++++++++++++++++++++++++--
+ include/winternl.h        |   3 +
+ 2 files changed, 152 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 69ce283ff1..58d3be62c7 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -359,6 +359,7 @@ static const size_t pages_vprot_shift = 20;
+ static const size_t pages_vprot_mask = (1 << 20) - 1;
+ static size_t pages_vprot_size;
+ static BYTE **pages_vprot;
++static BYTE **pages_write_trap;
+ #else  /* on 32-bit we use a simple array with one byte per page */
+ static BYTE *pages_vprot;
+ #endif
+@@ -1345,6 +1346,66 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+     return size;
+ }
+ 
++static BOOL emulator_write_traps;
++static int get_unix_prot( BYTE vprot );
++
++
++static BOOL set_page_write_trap( const void *addr, size_t size, BYTE trap )
++{
++#ifdef _WIN64
++    size_t idx = (size_t)addr >> page_shift;
++    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++    size_t next;
++    BYTE *ptr;
++
++    if (!pages_write_trap)
++    {
++        if (!trap) return TRUE;
++        if ((ptr = anon_mmap_alloc( pages_vprot_size * sizeof(*pages_write_trap), PROT_READ | PROT_WRITE )) == MAP_FAILED)
++            return FALSE;
++        pages_write_trap = (BYTE **)ptr;
++    }
++    for ( ; idx < end; idx = next)
++    {
++        next = min( end, (idx | pages_vprot_mask) + 1 );
++        if (!(ptr = pages_write_trap[idx >> pages_vprot_shift]))
++        {
++            if (!trap) continue;
++            if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED) return FALSE;
++            pages_write_trap[idx >> pages_vprot_shift] = ptr;
++        }
++        memset( ptr + (idx & pages_vprot_mask), trap, next - idx );
++    }
++    return TRUE;
++#else
++    return !trap;
++#endif
++}
++
++
++static BOOL is_host_page_write_trapped( const void *addr )
++{
++#ifdef _WIN64
++    const char *base = ROUND_ADDR( addr, host_page_mask );
++    size_t i, idx = (size_t)base >> page_shift;
++    BOOL trapped = FALSE;
++    const BYTE *ptr;
++
++    if (!pages_write_trap || (idx >> pages_vprot_shift) >= pages_vprot_size) return FALSE;
++    if (!(ptr = pages_write_trap[idx >> pages_vprot_shift])) return FALSE;
++    ptr += idx & pages_vprot_mask;
++    for (i = 0; i < host_page_size / page_size; i++)
++    {
++        if (ptr[i]) trapped = TRUE;
++        else if (get_unix_prot( get_page_vprot( base + i * page_size ) ) & PROT_WRITE) return FALSE;
++    }
++    return trapped;
++#else
++    return FALSE;
++#endif
++}
++
++
+ /***********************************************************************
+  *           set_page_vprot
+  *
+@@ -1355,6 +1416,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
++    set_page_write_trap( addr, size, 0 );
+ #ifdef _WIN64
+     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+     {
+@@ -1544,6 +1606,15 @@ static int get_unix_prot( BYTE vprot )
+ }
+ 
+ 
++static int get_host_unix_prot( const void *addr, BYTE vprot )
++{
++    int prot = get_unix_prot( vprot );
++
++    if ((prot & PROT_WRITE) && is_host_page_write_trapped( addr )) prot &= ~PROT_WRITE;
++    return prot;
++}
++
++
+ /***********************************************************************
+  *           dump_view
+  */
+@@ -2279,11 +2350,11 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+     size = ROUND_SIZE( base, size, host_page_mask );
+ 
+     vprot = get_host_page_vprot( addr );
+-    prot = get_unix_prot( (vprot & ~clear) | set );
++    prot = get_host_unix_prot( addr, (vprot & ~clear) | set );
+     for (count = i = 1; i < size / host_page_size; i++, count++)
+     {
+         vprot = get_host_page_vprot( addr + count * host_page_size );
+-        next = get_unix_prot( (vprot & ~clear) | set );
++        next = get_host_unix_prot( addr + count * host_page_size, (vprot & ~clear) | set );
+         if (next == prot) continue;
+         if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
+         addr += count * host_page_size;
+@@ -2301,6 +2372,7 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
++    set_page_write_trap( base, size, 0 );
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
+         /* each page may need different protections depending on write watch flag */
+@@ -2337,7 +2409,7 @@ static CROSS_PROCESS_WORK_LIST *emulator_work_list(void)
+ 
+ static BOOL emulator_traps_code_writes(void)
+ {
+-    return is_arm64ec() || emulator_work_list();
++    return !emulator_write_traps && (is_arm64ec() || emulator_work_list());
+ }
+ 
+ 
+@@ -5765,14 +5837,14 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+             }
+         }
+         /* ignore fault if page is writable now */
+-        if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
++        if (get_host_unix_prot( page, get_host_page_vprot( page )) & PROT_WRITE)
+         {
+             if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
+                 ret = STATUS_SUCCESS;
+         }
+     }
+     if (ret == STATUS_ACCESS_VIOLATION && (vprot & VPROT_COMMITTED) &&
+-        (err == EXCEPTION_WRITE_FAULT ? (get_unix_prot( vprot ) & PROT_WRITE) :
++        (err == EXCEPTION_WRITE_FAULT ? (get_host_unix_prot( page, vprot ) & PROT_WRITE) :
+          err == EXCEPTION_EXECUTE_FAULT ? (get_unix_prot( vprot ) & PROT_EXEC) : (get_unix_prot( vprot ) & PROT_READ)) &&
+         host_allows_access( page, err ))
+         ret = STATUS_SUCCESS;
+@@ -5861,6 +5933,16 @@ static void queue_emulated_code_write( void *addr, SIZE_T size )
+ }
+ 
+ 
++static BOOL release_emulator_write_trap( char *page )
++{
++    if (!is_host_page_write_trapped( page )) return FALSE;
++    set_page_write_trap( page, host_page_size, 0 );
++    if (!mprotect_range( page, host_page_size, 0, 0 )) return TRUE;
++    set_page_write_trap( page, host_page_size, 1 );
++    return FALSE;
++}
++
++
+ /***********************************************************************
+  *           virtual_handle_emulated_code_write
+  *
+@@ -5877,6 +5959,14 @@ BOOL virtual_handle_emulated_code_write( void *addr )
+     BOOL ret = FALSE;
+     BYTE vprot;
+ 
++    if (emulator_write_traps)
++    {
++        mutex_lock( &virtual_mutex );
++        ret = release_emulator_write_trap( page );
++        mutex_unlock( &virtual_mutex );
++        if (ret) queue_emulated_code_write( page, host_page_size );
++        return ret;
++    }
+     if (!emulator_traps_code_writes()) return FALSE;
+ 
+     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+@@ -5971,6 +6061,7 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
+         if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
+         if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
+             return STATUS_INVALID_USER_BUFFER;
++        if (release_emulator_write_trap( addr + i )) queue_emulated_code_write( addr + i, host_page_size );
+     }
+     if (*has_write_watch)
+         mprotect_range( addr, size, 0, VPROT_WRITEWATCH );  /* temporarily enable write access */
+@@ -8350,6 +8441,51 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
+     return ret;
+ }
+ 
++static NTSTATUS set_emulator_write_trap( ULONG_PTR count, MEMORY_RANGE_ENTRY *addresses, BYTE trap )
++{
++    ULONG_PTR i;
++    sigset_t sigset;
++    NTSTATUS ret = STATUS_SUCCESS;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    emulator_write_traps = TRUE;
++    for (i = 0; i < count && !ret; i++)
++    {
++        char *base = ROUND_ADDR( addresses[i].VirtualAddress, page_mask );
++        char *end = base + ROUND_SIZE( addresses[i].VirtualAddress, addresses[i].NumberOfBytes, page_mask );
++
++        while (base < end)
++        {
++            struct file_view *view = find_view( base, 0 );
++            char *chunk_end;
++
++            if (!view)
++            {
++                ret = STATUS_MEMORY_NOT_ALLOCATED;
++                break;
++            }
++            chunk_end = min( end, (char *)view->base + view->size );
++            if (!set_page_write_trap( base, chunk_end - base, trap ))
++            {
++                set_page_write_trap( base, chunk_end - base, 0 );
++                mprotect_range( base, chunk_end - base, 0, 0 );
++                ret = STATUS_NO_MEMORY;
++                break;
++            }
++            if (mprotect_range( base, chunk_end - base, 0, 0 ))
++            {
++                ret = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
++                set_page_write_trap( base, chunk_end - base, 0 );
++                mprotect_range( base, chunk_end - base, 0, 0 );
++                break;
++            }
++            base = chunk_end;
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
+ /***********************************************************************
+  *           NtSetInformationVirtualMemory   (NTDLL.@)
+  *           ZwSetInformationVirtualMemory   (NTDLL.@)
+@@ -8379,6 +8515,14 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
+         if (!count) return STATUS_INVALID_PARAMETER_3;
+         return set_dirty_state_information( count, addresses );
+ 
++    case VmWineEmulatorWriteTrapInformation:
++        if (process != GetCurrentProcess()) return STATUS_NOT_SUPPORTED;
++        if (!ptr) return STATUS_INVALID_PARAMETER_5;
++        if (size != sizeof(ULONG)) return STATUS_INVALID_PARAMETER_6;
++        if (*(ULONG *)ptr > 1) return STATUS_INVALID_PARAMETER_5;
++        if (count && !addresses) return STATUS_INVALID_PARAMETER_4;
++        return set_emulator_write_trap( count, addresses, *(ULONG *)ptr );
++
+     default:
+         FIXME("(%p,info_class=%d,%lu,%p,%p,%u) Unknown information class\n",
+               process, info_class, count, addresses, ptr, size);
+diff --git a/include/winternl.h b/include/winternl.h
+index ef0f24ecbc..4e50362edb 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2561,6 +2561,9 @@ typedef enum
+     VmPhysicalContiguityInformation,
+     VmVirtualMachinePrepopulateInformation,
+     VmRemoveFromWorkingSetInformation,
++#ifdef __WINESRC__
++    VmWineEmulatorWriteTrapInformation = 1000,
++#endif
+ } VIRTUAL_MEMORY_INFORMATION_CLASS, *PVIRTUAL_MEMORY_INFORMATION_CLASS;
+ 
+ typedef struct _MEMORY_RANGE_ENTRY
+-- 
+2.43.0
+

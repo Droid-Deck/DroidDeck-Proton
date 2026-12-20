@@ -1,0 +1,90 @@
+From: maxjivi05 <maxjividen@gmail.com>
+Subject: [PATCH] ntdll: Let WoW64 system calls write into code pages the emulator write-protected.
+
+A software WoW64 CPU write-protects the RWX pages it translated x86 code from,
+the same way an ARM64EC emulator does. Apply the same fault handling to WoW64
+processes whose CPU is software, and report the write through the WoW64
+cross-process work list so the emulator drops its translations of the page.
+Process the work list again when the system call returns, so the guest
+cannot run a stale translation of the page before its next system call.
+---
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -1061,6 +1061,7 @@ NTSTATUS WINAPI Wow64SystemServiceEx( UINT num, UINT *args )
+     }
+     status = wow64_syscall( args, table->ServiceTable[id] );
+     free_temp_data();
++    Wow64ProcessPendingCrossProcessItems();
+     return status;
+ }
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3e9c79d..6da339b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2128,6 +2128,31 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
+ }
+ 
+ 
++static CROSS_PROCESS_WORK_LIST *emulator_work_list(void)
++{
++    if (is_arm64ec())
++    {
++        CHPEV2_PROCESS_INFO *info = peb->ChpeV2ProcessInfo;
++        return info ? (CROSS_PROCESS_WORK_LIST *)info->CrossProcessWorkList : NULL;
++    }
++#ifdef _WIN64
++    if (is_wow64())
++    {
++        WOW64INFO *info = (WOW64INFO *)(wow_peb + 1);
++        if (info->CpuFlags & WOW64_CPUFLAGS_SOFTWARE)
++            return (CROSS_PROCESS_WORK_LIST *)(ULONG_PTR)info->CrossProcessWorkList;
++    }
++#endif
++    return NULL;
++}
++
++
++static BOOL emulator_traps_code_writes(void)
++{
++    return is_arm64ec() || emulator_work_list();
++}
++
++
+ /***********************************************************************
+  *           set_protection
+  *
+@@ -2142,7 +2167,7 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+     if (is_view_valloc( view ))
+     {
+         if (vprot & VPROT_WRITECOPY) return STATUS_INVALID_PAGE_PROTECTION;
+-        if (is_arm64ec() && (vprot & VPROT_EXEC) && !(vprot & VPROT_WRITE))
++        if ((vprot & VPROT_EXEC) && !(vprot & VPROT_WRITE) && emulator_traps_code_writes())
+         {
+             BYTE old;
+             if (get_vprot_range_size( base, size, VPROT_WRITE | VPROT_EXEC, &old ) >= size &&
+@@ -5177,12 +5202,11 @@ static BOOL image_section_is_rwx( const struct file_view *view, const char *page
+  */
+ static void queue_emulated_code_write( void *addr, SIZE_T size )
+ {
+-    CHPEV2_PROCESS_INFO *info = peb->ChpeV2ProcessInfo;
+-    CROSS_PROCESS_WORK_LIST *list;
++    CROSS_PROCESS_WORK_LIST *list = emulator_work_list();
+     CROSS_PROCESS_WORK_ENTRY *entry;
+     CROSS_PROCESS_WORK_HDR prev, new;
+ 
+-    if (!info || !(list = (CROSS_PROCESS_WORK_LIST *)info->CrossProcessWorkList)) return;
++    if (!list) return;
+ 
+     do
+     {
+@@ -5231,7 +5255,7 @@ BOOL virtual_handle_emulated_code_write( void *addr )
+     BOOL ret = FALSE;
+     BYTE vprot;
+ 
+-    if (!is_arm64ec()) return FALSE;
++    if (!emulator_traps_code_writes()) return FALSE;
+ 
+     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+     if ((view = find_view( page, host_page_size )) &&
