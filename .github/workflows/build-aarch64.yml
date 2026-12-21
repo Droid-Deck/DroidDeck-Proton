@@ -322,6 +322,7 @@ jobs:
           has dlls/ntdll/unix/virtual.c "static NTSTATUS commit_file_view_tail( struct file_view *view, void *base, SIZE_T size, ULONG protect )"
           has dlls/ntdll/unix/virtual.c "if (!(status = commit_file_view_tail( view, base, size, protect )))"
           has dlls/ntdll/unix/virtual.c "if (!(alloc_type & MEM_RESERVE) || (alloc_type & MEM_REPLACE_PLACEHOLDER))"
+          has dlls/ntdll/unix/virtual.c "void *base = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;"
           exit $fail
 
   verify:

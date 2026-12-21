@@ -514,7 +514,7 @@ Elizabeth Figura (esync, fsync, ntsync) · maxjivi05 / DroidDeck (droiddeck-esyn
 Arihany and GameNative (SD card fixes) · Brendan Shanks, utkarshdalal, whatsupbros
 (.NET fix) · arusiasotto (WoW ARM64EC fix) · Fabien Romano (winebus SDL signal fix) · Dmage22 ([FEX-D2](https://github.com/Dmage22/FEX-D2), Blizzard loader fixes) · oldschoola
 ([linux_maplestory](https://github.com/oldschoola/linux_maplestory), MapleStory research) · TimmyTurner51
-([fh6-wine-fex](https://github.com/TimmyTurner51/fh6-wine-fex), ARM64X import thunk research) · GameNative proton-wine and Armada (system call writes into emulator protected pages) · Jason A. Donenfeld (oversized MEM_RESERVE view research) · FEX-Emu, DXVK, vkd3d-proton, dxvk-nvapi, d7vk and every
+([fh6-wine-fex](https://github.com/TimmyTurner51/fh6-wine-fex), ARM64X import thunk research) · GameNative proton-wine and Armada (system call writes into emulator protected pages) · davidluogj ([GameNative proton-wine](https://github.com/GameNative/proton-wine/pull/42), emulator stack release) · Jason A. Donenfeld (oversized MEM_RESERVE view research) · FEX-Emu, DXVK, vkd3d-proton, dxvk-nvapi, d7vk and every
 patch author named in the commit history.
 
 ## License
