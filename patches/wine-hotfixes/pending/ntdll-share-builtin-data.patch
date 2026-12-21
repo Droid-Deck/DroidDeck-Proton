@@ -1,0 +1,74 @@
+Subject: [PATCH] ntdll: Share read-only data pages of Wine builtins
+
+Wine services repeatedly load the same small DLLs. When an installed
+builtin has a complete, page-aligned, read-only data section, the image
+itself can back a private mapping. Relocations still dirty only the
+pages they touch.
+
+Use the existing section loader and retain the anonymous fallback.
+Keep offloaded DLLs anonymous by comparing the image's filesystem
+with the Wine installation. Android cards may evade Wine's removable
+media check. Leave code, writable sections, offset views, game images
+and the large image cache alone.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3898,1 +3898,33 @@
++/* Called under virtual_mutex. The Windows DLLs may live on a separate SD card. */
++static BOOL builtin_data_file( const struct stat *st )
++{
++    static dev_t dll_device;
++    static BOOL have_device;
++    struct stat dir;
++
++    if (st->st_size >= IMAGE_CACHE_MIN_SIZE) return FALSE;
++    if (!have_device)
++    {
++        if (build_dir || !dll_paths || !dll_paths[0] || stat( dll_paths[0], &dir )) return FALSE;
++        dll_device = dir.st_dev;
++        have_device = TRUE;
++    }
++    return st->st_dev == dll_device;
++}
++
++static BOOL map_builtin_data( struct file_view *view, int fd, const IMAGE_SECTION_HEADER *sec,
++                              SIZE_T file_start, SIZE_T file_size, SIZE_T align_mask )
++{
++    const DWORD data = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
++    const DWORD other = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED;
++
++    if ((sec->Characteristics & (data | other)) != data) return FALSE;
++    if ((sec->VirtualAddress | file_start | file_size) & (align_mask | host_page_mask)) return FALSE;
++    if (file_start != sec->PointerToRawData || file_size != sec->SizeOfRawData) return FALSE;
++
++    /* Relocations get private pages. Clean data stays shared across Wine services. */
++    return map_file_into_view( view, fd, sec->VirtualAddress, file_size, file_start,
++                               VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE, FALSE ) == STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+@@ -3905,3 +3937,3 @@
+                                      struct pe_image_info *image_info, USHORT machine,
+-                                     int shared_fd, BOOL removable, BOOL force_anon )
++                                     int shared_fd, BOOL removable, BOOL force_anon, BOOL builtin_data )
+ {
+@@ -3927,2 +3959,3 @@
+-    fstat( fd, &st );
++    if (fstat( fd, &st )) return STATUS_INVALID_IMAGE_FORMAT;
++    if (builtin_data) builtin_data = builtin_data_file( &st );
+     header_size = min( image_info->header_size, st.st_size );
+@@ -4048,2 +4081,5 @@
+         end = file_start + file_size;
++        if (builtin_data && end >= file_start && end <= st.st_size &&
++            map_builtin_data( view, fd, &sec[i], file_start, file_size, align_mask ))
++            continue;
+         if (sec[i].PointerToRawData < st.st_size &&
+@@ -4335,6 +4371,4 @@
+-    /* Force PE images to come up as anonymous memory so later mprotect() calls
+-     * that flip text sections to PROT_EXEC succeed on strict-W^X kernels
+-     * (e.g. Android arm64) and noexec filesystems (e.g. an SD card). */
++    /* Text still needs the anonymous fallback on strict W^X kernels and noexec mounts. */
+     status = map_image_into_view( view, nt_name, unix_fd, image_info, machine, shared_fd,
+-                                  needs_close, TRUE );
++                                  needs_close, TRUE, is_builtin && image_info->wine_builtin && !offset && !needs_close );
+     if (status == STATUS_SUCCESS)
