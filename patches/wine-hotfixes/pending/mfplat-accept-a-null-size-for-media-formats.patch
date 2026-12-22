@@ -1,0 +1,72 @@
+Subject: [PATCH] mfplat: Accept a NULL size when creating wave and video formats.
+
+The size argument of MFCreateWaveFormatExFromMFMediaType and
+MFCreateMFVideoFormatFromMFMediaType is optional on Windows (_Out_opt_
+in mfapi.h). Wine writes the size through the pointer without a check,
+so a caller that passes NULL ends on a null write in mfplat.
+
+--- a/dlls/mfplat/mediatype.c
++++ b/dlls/mfplat/mediatype.c
+@@ -2994,7 +2994,7 @@
+ HRESULT WINAPI MFCreateWaveFormatExFromMFMediaType(IMFMediaType *mediatype, WAVEFORMATEX **ret_format,
+         UINT32 *size, UINT32 flags)
+ {
+-    UINT32 extra_size = 0, user_size;
++    UINT32 extra_size = 0, user_size, format_size;
+     WAVEFORMATEX *format;
+     GUID major, subtype, basetype = MFAudioFormat_Base;
+     void *user_data;
+@@ -3030,6 +3030,9 @@
+     if (flags == MFWaveFormatExConvertFlag_ForceExtensible)
+         extra_size = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(*format);
+ 
++    if (!size)
++        size = &format_size;
++
+     *size = sizeof(*format) + user_size + extra_size;
+     if (!(format = CoTaskMemAlloc(*size)))
+         return E_OUTOFMEMORY;
+@@ -3268,13 +3271,16 @@
+  */
+ HRESULT WINAPI MFCreateMFVideoFormatFromMFMediaType(IMFMediaType *media_type, MFVIDEOFORMAT **video_format, UINT32 *size)
+ {
+-    UINT32 palette_size = 0, user_data_size = 0;
++    UINT32 palette_size = 0, user_data_size = 0, format_size;
+     MFVIDEOFORMAT *format;
+     INT32 stride;
+     GUID guid;
+ 
+     TRACE("%p, %p, %p.\n", media_type, video_format, size);
+ 
++    if (!size)
++        size = &format_size;
++
+     if (SUCCEEDED(IMFMediaType_GetBlobSize(media_type, &MF_MT_PALETTE, &palette_size)))
+         *size = offsetof(MFVIDEOFORMAT, surfaceInfo.Palette[palette_size / sizeof(MFPaletteEntry) + 1]);
+     else
+--- a/dlls/mfplat/tests/mfplat.c
++++ b/dlls/mfplat/tests/mfplat.c
+@@ -6170,6 +6170,11 @@
+         ok(format->cbSize == wave_fmt_tests[i].size_field, "Unexpected size field, %u.\n", format->cbSize);
+         CoTaskMemFree(format);
+ 
++        hr = MFCreateWaveFormatExFromMFMediaType(mediatype, &format, NULL, MFWaveFormatExConvertFlag_Normal);
++        ok(hr == S_OK, "Failed to create format, hr %#lx.\n", hr);
++        ok(format->wFormatTag == wave_fmt_tests[i].format_tag, "Expected tag %x, got %x.\n", wave_fmt_tests[i].format_tag, format->wFormatTag);
++        CoTaskMemFree(format);
++
+         hr = MFCreateWaveFormatExFromMFMediaType(mediatype, (WAVEFORMATEX **)&format_ext, &size,
+                 MFWaveFormatExConvertFlag_ForceExtensible);
+         ok(hr == S_OK, "Failed to create format, hr %#lx.\n", hr);
+@@ -8727,6 +8732,11 @@
+     ok(hr == S_OK, "Failed to create media type, hr %#lx.\n", hr);
+ 
+     expect_size = sizeof(*video_format);
++    hr = MFCreateMFVideoFormatFromMFMediaType(media_type, &video_format, NULL);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(video_format->dwSize == sizeof(*video_format), "Unexpected size %lu.\n", video_format->dwSize);
++    CoTaskMemFree(video_format);
++
+     hr = MFCreateMFVideoFormatFromMFMediaType(media_type, &video_format, &size);
+     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+     ok(!!video_format, "Unexpected format.\n");
