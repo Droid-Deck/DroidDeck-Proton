@@ -1,0 +1,227 @@
+Subject: [PATCH] ntoskrnl.exe: Remove the children of a device that goes away before they are listed
+
+A driver creates child devices when its device starts and asks for a new
+listing. The parent's children are known only after that listing. When the
+parent was removed first, the queued listing was dropped with it, so the
+children never got a remove request. They stayed behind with the parent's
+name, and a later device that reused the parent's address could not create
+its own children: "failed to create device, status 0xc0000035". The game
+then saw no controller until the session ended.
+
+Before a device with a queued listing is removed, ask its driver for the
+children once more and remove the new ones with it. Nothing is asked when no
+listing is queued.
+
+A listing now also handles the devices that are gone before it sets up the
+new ones. A device that comes back at once has the same instance ID as the
+old one, and removing the old one last turned off the interface that the new
+one had just enabled.
+
+hidclass sends a raw input removal only for a device that was started.
+
+--- a/dlls/hidclass.sys/pnp.c
++++ b/dlls/hidclass.sys/pnp.c
+@@ -617,7 +617,7 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
+             break;
+ 
+         case IRP_MN_REMOVE_DEVICE:
+-            send_wm_input_device_change( pdo, GIDC_REMOVAL );
++            if (pdo->link_name.Buffer) send_wm_input_device_change( pdo, GIDC_REMOVAL );
+ 
+             IoSetDeviceInterfaceState( &pdo->link_name, FALSE );
+             if (pdo->is_mouse) IoSetDeviceInterfaceState( &pdo->mouse_link_name, FALSE );
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -502,12 +502,100 @@ static void forget_invalidated_device( DEVICE_OBJECT *device )
+     LeaveCriticalSection( &invalidated_devices_cs );
+ }
+ 
++static BOOL is_invalidated_device( const DEVICE_OBJECT *device )
++{
++    BOOL found = FALSE;
++    size_t i;
++
++    EnterCriticalSection( &invalidated_devices_cs );
++    for (i = 0; i < invalidated_devices_count && !found; ++i)
++        found = invalidated_devices[i] == device;
++    LeaveCriticalSection( &invalidated_devices_cs );
++    return found;
++}
++
++static NTSTATUS query_bus_relations( DEVICE_OBJECT *device, DEVICE_RELATIONS **relations )
++{
++    IO_STATUS_BLOCK irp_status;
++    IO_STACK_LOCATION *irpsp;
++    KEVENT event;
++    IRP *irp;
++
++    device = IoGetAttachedDevice( device );
++
++    KeInitializeEvent( &event, NotificationEvent, FALSE );
++    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
++        return STATUS_NO_MEMORY;
++
++    irpsp = IoGetNextIrpStackLocation( irp );
++    irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
++    irpsp->Parameters.QueryDeviceRelations.Type = BusRelations;
++
++    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
++    if (IoCallDriver( device, irp ) == STATUS_PENDING)
++        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++
++    if (irp_status.Status)
++        ERR("Failed to enumerate child devices, status %#lx.\n", irp_status.Status);
++    else
++        *relations = (DEVICE_RELATIONS *)irp_status.Information;
++    return irp_status.Status;
++}
++
++static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *device )
++{
++    ULONG i;
++    for (i = 0; i < list->Count; ++i)
++    {
++        if (list->Objects[i] == device)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static void add_unlisted_children( DEVICE_OBJECT *device )
++{
++    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    DEVICE_RELATIONS *relations, *children, *listed = wine_device->children;
++    ULONG i, count = listed ? listed->Count : 0;
++
++    if (!is_invalidated_device( device ) || query_bus_relations( device, &relations )) return;
++
++    if ((children = ExAllocatePool( PagedPool, offsetof( DEVICE_RELATIONS, Objects[count + relations->Count] ) )))
++    {
++        for (i = 0; i < count; ++i) children->Objects[i] = listed->Objects[i];
++        children->Count = count;
++    }
++
++    for (i = 0; i < relations->Count; ++i)
++    {
++        DEVICE_OBJECT *child = relations->Objects[i];
++
++        if (!children || (listed && device_in_list( listed, child )))
++            ObDereferenceObject( child );
++        else
++        {
++            TRACE( "Adding unlisted child %p of device %p.\n", child, device );
++            children->Objects[children->Count++] = child;
++        }
++    }
++    ExFreePool( relations );
++
++    if (children)
++    {
++        ExFreePool( listed );
++        wine_device->children = children;
++    }
++}
++
+ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
+ {
+     struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
+ 
+     TRACE( "Removing device %p, code %x.\n", device, code );
+ 
++    if (code == IRP_MN_SURPRISE_REMOVAL) add_unlisted_children( device );
++
+     if (wine_device->children)
+     {
+         ULONG i;
+@@ -538,17 +626,6 @@ static void remove_device( DEVICE_OBJECT *device )
+     send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
+ }
+ 
+-static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *device )
+-{
+-    ULONG i;
+-    for (i = 0; i < list->Count; ++i)
+-    {
+-        if (list->Objects[i] == device)
+-            return TRUE;
+-    }
+-    return FALSE;
+-}
+-
+ static void handle_bus_relations( DEVICE_OBJECT *parent )
+ {
+     struct wine_device *wine_parent = CONTAINING_RECORD(parent, struct wine_device, device_obj);
+@@ -557,11 +634,7 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+     WCHAR parent_id[MAX_DEVICE_ID_LEN];
+     WCHAR (*child_ids)[MAX_DEVICE_ID_LEN] = NULL;
+     DEVICE_RELATIONS *relations;
+-    IO_STATUS_BLOCK irp_status;
+-    IO_STACK_LOCATION *irpsp;
+     HDEVINFO set;
+-    KEVENT event;
+-    IRP *irp;
+     DWORD count = 0;
+     ULONG i;
+ 
+@@ -571,30 +644,27 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+ 
+     parent = IoGetAttachedDevice( parent );
+ 
+-    KeInitializeEvent( &event, NotificationEvent, FALSE );
+-    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, parent, NULL, 0, NULL, &event, &irp_status )))
++    if (query_bus_relations( parent, &relations ))
+     {
+         SetupDiDestroyDeviceInfoList( set );
+         return;
+     }
+ 
+-    irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
+-    irpsp->Parameters.QueryDeviceRelations.Type = BusRelations;
+-
+-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+-    if (IoCallDriver( parent, irp ) == STATUS_PENDING)
+-        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++    TRACE("Got %lu devices.\n", relations->Count);
+ 
+-    relations = (DEVICE_RELATIONS *)irp_status.Information;
+-    if (irp_status.Status)
++    if (wine_parent->children)
+     {
+-        ERR("Failed to enumerate child devices, status %#lx.\n", irp_status.Status);
+-        SetupDiDestroyDeviceInfoList( set );
+-        return;
+-    }
++        for (i = 0; i < wine_parent->children->Count; ++i)
++        {
++            DEVICE_OBJECT *child = wine_parent->children->Objects[i];
+ 
+-    TRACE("Got %lu devices.\n", relations->Count);
++            if (!device_in_list( relations, child ))
++            {
++                TRACE("Removing device %p.\n", child);
++                remove_device( child );
++            }
++        }
++    }
+ 
+     for (i = 0; i < relations->Count; ++i)
+     {
+@@ -610,16 +680,7 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+     if (wine_parent->children)
+     {
+         for (i = 0; i < wine_parent->children->Count; ++i)
+-        {
+-            DEVICE_OBJECT *child = wine_parent->children->Objects[i];
+-
+-            if (!device_in_list( relations, child ))
+-            {
+-                TRACE("Removing device %p.\n", child);
+-                remove_device( child );
+-            }
+-            ObDereferenceObject( child );
+-        }
++            ObDereferenceObject( wine_parent->children->Objects[i] );
+     }
+ 
+     ExFreePool( wine_parent->children );
