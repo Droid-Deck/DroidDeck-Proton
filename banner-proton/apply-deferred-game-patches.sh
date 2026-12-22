@@ -37,6 +37,7 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-treat-syscalls-from-host-code-a
 apply "$root/patches/wine-hotfixes/pending/ntdll-retry-blocking-signals-dropped-by-a-tracer.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-map-pe-header-from-file-under-emulation.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-large-image-pages.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-relative-lookup.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-allow-reserved-file-views-past-end-of-file.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-system-call-writes-into-emulator-protected-pages.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-report-system-call-code-writes-to-the-emulator.patch"
