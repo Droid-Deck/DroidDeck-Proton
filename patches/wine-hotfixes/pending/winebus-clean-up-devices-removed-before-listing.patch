@@ -1,0 +1,186 @@
+Subject: [PATCH] winebus.sys: Clean up devices that are removed before they are listed
+
+A device is deleted when it gets its remove request. A device that is
+unplugged before the first listing after it was created is never seen by the
+plug and play manager, so it got no request. It was never deleted, and its
+device node stayed marked as in use: "already tracked, ignoring duplicate
+add/change event". Every later controller on that node was ignored.
+
+Remember which devices were listed. The others are deleted at the next
+listing, on the same thread that deletes all other devices.
+
+Forget the node's name as soon as the node is gone, so a controller that
+comes back before the old device is deleted is not ignored either.
+
+A listed device was also taken off the list twice, at the event and at the
+remove request. When the list had changed in between, the second time took a
+newly added device off the list. Its input was then dropped. The entry is
+now reset after the first time.
+
+Not changed: when a hidraw device replaces another one and cannot be created,
+no listing is asked for. The replaced device is then deleted at the next
+controller event, listed or not.
+
+--- a/dlls/winebus.sys/bus_udev.c
++++ b/dlls/winebus.sys/bus_udev.c
+@@ -317,6 +317,12 @@ static struct base_device *find_device_from_devnode(const char *path)
+     return NULL;
+ }
+ 
++static void remove_devnode(struct base_device *impl)
++{
++    bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++    impl->devnode[0] = 0;
++}
++
+ static void hidraw_device_destroy(struct unix_device *iface)
+ {
+     struct hidraw_device *impl = hidraw_impl_from_unix_device(iface);
+@@ -2202,7 +2208,7 @@ static void maybe_remove_devnode(const char *base, const char *dir)
+ 
+     snprintf(devnode, sizeof(devnode), "%s/%s", dir, base);
+     impl = find_device_from_devnode(devnode);
+-    if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++    if (impl) remove_devnode(impl);
+     else WARN("failed to find device for path %s\n", devnode);
+ }
+ 
+@@ -2395,7 +2401,7 @@ static void process_monitor_event(struct udev_monitor *monitor)
+     else
+     {
+         impl = find_device_from_devnode(devnode);
+-        if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++        if (impl) remove_devnode(impl);
+         else WARN("failed to find device for udev device %p\n", dev);
+     }
+ 
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -352,6 +352,7 @@ struct device_extension
+ 
+     CRITICAL_SECTION cs;
+     enum device_state state;
++    BOOL reported;
+ 
+     struct device_desc desc;
+     GUID container_id;
+@@ -389,6 +390,7 @@ static CRITICAL_SECTION_DEBUG critsect_debug =
+ static CRITICAL_SECTION device_list_cs = { &critsect_debug, -1, 0, 0, 0, 0 };
+ 
+ static struct list device_list = LIST_INIT(device_list);
++static struct list unreported_list = LIST_INIT(unreported_list);
+ 
+ static GUID sony_active_controller;
+ static BOOL sony_active_controller_valid;
+@@ -966,6 +968,8 @@ static void bus_unlink_hid_device(DEVICE_OBJECT *device)
+ 
+     RtlEnterCriticalSection(&device_list_cs);
+     list_remove(&ext->entry);
++    if (ext->reported) list_init(&ext->entry);
++    else list_add_tail(&unreported_list, &ext->entry);
+     RtlLeaveCriticalSection(&device_list_cs);
+ }
+ 
+@@ -1130,11 +1134,56 @@ __ASM_STDCALL_FUNC(wrap_fastcall_func1, 8,
+ #define call_fastcall_func1(func,a) func(a)
+ #endif
+ 
++static void delete_hid_device(DEVICE_OBJECT *device)
++{
++    struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
++    struct hid_report *report, *next;
++    HIDP_REPORT_IDS *reports;
++    ULONG i;
++
++    unix_device_remove(device);
++
++    ext->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection(&ext->cs);
++
++    LIST_FOR_EACH_ENTRY_SAFE(report, next, &ext->reports, struct hid_report, entry)
++        RtlFreeHeap(GetProcessHeap(), 0, report);
++
++    reports = ext->collection_desc.ReportIDs;
++    for (i = 0; i < ext->collection_desc.ReportIDsLength; ++i)
++    {
++        if (!reports[i].InputLength) continue;
++        RtlFreeHeap(GetProcessHeap(), 0, ext->last_reports[reports[i].ReportID]);
++    }
++    HidP_FreeCollectionDescription(&ext->collection_desc);
++    RtlFreeHeap(GetProcessHeap(), 0, ext->report_desc);
++
++    IoDeleteDevice(device);
++}
++
++static void delete_unreported_devices(void)
++{
++    struct list devices = LIST_INIT(devices);
++    struct device_extension *ext, *next;
++
++    RtlEnterCriticalSection(&device_list_cs);
++    list_move_tail(&devices, &unreported_list);
++    RtlLeaveCriticalSection(&device_list_cs);
++
++    LIST_FOR_EACH_ENTRY_SAFE(ext, next, &devices, struct device_extension, entry)
++    {
++        TRACE("device %p was removed before it was reported\n", ext->device);
++        delete_hid_device(ext->device);
++    }
++}
++
+ static NTSTATUS build_device_relations(DEVICE_RELATIONS **devices)
+ {
+     struct device_extension *ext;
+     int i;
+ 
++    delete_unreported_devices();
++
+     RtlEnterCriticalSection(&device_list_cs);
+     *devices = ExAllocatePool(PagedPool, offsetof(DEVICE_RELATIONS, Objects[list_count(&device_list)]));
+ 
+@@ -1149,6 +1198,7 @@ static NTSTATUS build_device_relations(DEVICE_RELATIONS **devices)
+     {
+         (*devices)->Objects[i] = ext->device;
+         call_fastcall_func1(ObfReferenceObject, ext->device);
++        ext->reported = TRUE;
+         i++;
+     }
+     RtlLeaveCriticalSection(&device_list_cs);
+@@ -2444,7 +2494,7 @@ static NTSTATUS pdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+     struct device_extension *ext = device->DeviceExtension;
+     NTSTATUS status = irp->IoStatus.Status;
+     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation(irp);
+-    struct hid_report *report, *next;
++    struct hid_report *report;
+     HIDP_REPORT_IDS *reports;
+     ULONG i, size;
+ 
+@@ -2510,27 +2560,11 @@ static NTSTATUS pdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+             remove_pending_irps(device);
+ 
+             bus_unlink_hid_device(device);
+-            unix_device_remove(device);
+-
+-            ext->cs.DebugInfo->Spare[0] = 0;
+-            DeleteCriticalSection(&ext->cs);
+ 
+             irp->IoStatus.Status = STATUS_SUCCESS;
+             IoCompleteRequest(irp, IO_NO_INCREMENT);
+ 
+-            LIST_FOR_EACH_ENTRY_SAFE(report, next, &ext->reports, struct hid_report, entry)
+-                RtlFreeHeap(GetProcessHeap(), 0, report);
+-
+-            reports = ext->collection_desc.ReportIDs;
+-            for (i = 0; i < ext->collection_desc.ReportIDsLength; ++i)
+-            {
+-                if (!reports[i].InputLength) continue;
+-                RtlFreeHeap(GetProcessHeap(), 0, ext->last_reports[reports[i].ReportID]);
+-            }
+-            HidP_FreeCollectionDescription(&ext->collection_desc);
+-            RtlFreeHeap(GetProcessHeap(), 0, ext->report_desc);
+-
+-            IoDeleteDevice(device);
++            delete_hid_device(device);
+             return STATUS_SUCCESS;
+ 
+         default:
