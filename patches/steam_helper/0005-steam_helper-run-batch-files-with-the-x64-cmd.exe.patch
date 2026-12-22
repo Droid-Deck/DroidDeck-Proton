@@ -1,0 +1,78 @@
+Subject: [PATCH] steam_helper: run batch files with the x64 cmd.exe from the ARM64 stub.
+
+--- a/steam_helper/steam.c	2026-12-22 06:52:13.582927701 -0500
++++ b/steam_helper/steam.c	2026-12-22 06:52:13.590931151 -0500
+@@ -415,6 +415,58 @@
+     return cmdline;
+ }
+ 
++#ifdef __aarch64__
++static BOOL is_batch_file( WCHAR *cmdline )
++{
++    WCHAR *end = get_end_of_excutable_name( cmdline );
++
++    if (end > cmdline && end[-1] == '"') --end;
++    if (end - cmdline < 4) return FALSE;
++    return streq_niw( end - 4, L".bat", 4 ) || streq_niw( end - 4, L".cmd", 4 );
++}
++
++/* cmd.exe is a hybrid image, so ShellExecute would start the ARM64 one from this process. Batch
++ * files expect the x64 one, as they got when this stub was ARM64EC. */
++static void run_batch_file( const WCHAR *cmdline, DWORD flags, BOOL hide_window )
++{
++    USHORT machine = IMAGE_FILE_MACHINE_AMD64;
++    STARTUPINFOEXW si = {{ sizeof(si) }};
++    PROCESS_INFORMATION pi;
++    WCHAR comspec[MAX_PATH], *command;
++    SIZE_T size = 0;
++    size_t len;
++
++    if (!GetEnvironmentVariableW( L"COMSPEC", comspec, ARRAY_SIZE(comspec) ))
++        wcscpy( comspec, L"C:\\windows\\system32\\cmd.exe" );
++    len = wcslen( comspec ) + wcslen( cmdline ) + 10;
++    command = malloc( len * sizeof(*command) );
++    swprintf( command, len, L"%s /s/c \"%s\"", comspec, cmdline );
++
++    InitializeProcThreadAttributeList( NULL, 1, 0, &size );
++    si.lpAttributeList = malloc( size );
++    InitializeProcThreadAttributeList( si.lpAttributeList, 1, 0, &size );
++    UpdateProcThreadAttribute( si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MACHINE_TYPE,
++                               &machine, sizeof(machine), NULL, NULL );
++    if (hide_window)
++    {
++        si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
++        si.StartupInfo.wShowWindow = SW_HIDE;
++    }
++
++    if (CreateProcessW( comspec, command, NULL, NULL, FALSE, flags | EXTENDED_STARTUPINFO_PRESENT,
++                        NULL, NULL, &si.StartupInfo, &pi ))
++    {
++        CloseHandle( pi.hThread );
++        CloseHandle( pi.hProcess );
++    }
++    else WINE_ERR("Failed to run %s: %lu\n", wine_dbgstr_w(cmdline), GetLastError());
++
++    DeleteProcThreadAttributeList( si.lpAttributeList );
++    free( si.lpAttributeList );
++    free( command );
++}
++#endif
++
+ static HANDLE run_process(BOOL *should_await, BOOL game_process)
+ {
+     WCHAR *cmdline = GetCommandLineW();
+@@ -588,6 +640,14 @@
+     WINE_TRACE("Executing via %s\n",
+         wine_dbgstr_a(use_shell_execute ? "ShellExecuteW" : "CreateProcessW"));
+ 
++#ifdef __aarch64__
++    if (use_shell_execute && is_batch_file( cmdline ))
++    {
++        run_batch_file( cmdline, flags, hide_window );
++        return INVALID_HANDLE_VALUE;
++    }
++#endif
++
+     if (use_shell_execute)
+     {
+         WCHAR *param = NULL;

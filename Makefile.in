@@ -444,6 +444,14 @@ $(eval $(call rules-cmake,glslang,x86_64,unix))
 $(eval $(call rules-cmake,glslang,aarch64,unix))
 
 
+ifeq ($(TARGET_ARCH),arm64)
+# steam.exe is built as ARM64 so that it does not load the x86 emulator. The two libraries it loads
+# need an ARM64 half beside the ARM64EC one that games use.
+STEAMEXE_aarch64_PE_ARCHS = aarch64 i386 x86_64
+LSTEAMCLIENT_aarch64_PE_ARCHS = arm64ec aarch64 i386 x86_64
+VRCLIENT_aarch64_PE_ARCHS = arm64ec aarch64 i386 x86_64
+endif
+
 ##
 ## lsteamclient
 ##
