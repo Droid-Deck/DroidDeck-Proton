@@ -1,0 +1,21 @@
+Subject: [PATCH] steam_helper: start the x86-64 build of ARM64X programs from the ARM64 stub.
+
+--- a/steam_helper/steam.c
++++ b/steam_helper/steam.c
+@@ -1257,6 +1257,16 @@
+ 
+     WINE_TRACE("\n");
+ 
++#ifdef __aarch64__
++    /* Games got the x86-64 build of ARM64X programs like cmd.exe or msiexec when this stub was
++     * ARM64EC. Ask ntdll to keep starting that one from this process. */
++    {
++        USHORT machine = IMAGE_FILE_MACHINE_AMD64;
++        NtSetInformationProcess( GetCurrentProcess(), 1102 /* ProcessWineHybridChildMachine */,
++                                 &machine, sizeof(machine) );
++    }
++#endif
++
+     if (steam_command_handler(argc, argv))
+         return 0;
+ 
