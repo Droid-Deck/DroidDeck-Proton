@@ -18,6 +18,8 @@ DRIVER = r'''
 int __cdecl __wine_dbg_header(enum __wine_debug_class c, struct __wine_debug_channel *ch, const char *s) { return -1; }
 int __cdecl __wine_dbg_output(const char *s) { return 0; }
 
+void DECLSPEC_NORETURN abort_process(int status) { abort(); }
+
 const char *build_dir;
 const char **dll_paths;
 static int backing, fail_map, mappings;
@@ -172,6 +174,8 @@ int __cdecl __wine_dbg_header(enum __wine_debug_class c, struct __wine_debug_cha
 int __cdecl __wine_dbg_output(const char *s) { return 0; }
 unsigned char __cdecl __wine_dbg_get_channel_flags(struct __wine_debug_channel *ch) { return 0; }
 const char *__cdecl __wine_dbg_strdup(const char *s) { return s; }
+#define ABORTED 42
+void DECLSPEC_NORETURN abort_process(int status) { _exit(ABORTED); }
 
 const char *build_dir, *config_dir;
 const char **dll_paths;
@@ -191,6 +195,8 @@ WCHAR WINAPI RtlUpcaseUnicodeChar(WCHAR c) { return c; }
 static const ULONGLONG preferred = 0x180000000;
 static SIZE_T align, text, thunk, data, idata, reloc_rva;
 static int image, fail_exec_map, fail_mremap, lose_mapping, good_moves, denied;
+static int fail_refill, fail_refill_protect;
+static void *lost;
 static BOOL counts_written;  /* qemu-user reports no written pages, every file page counts as written then */
 
 /* ---- the host ---- */
@@ -256,6 +262,11 @@ long __wrap_syscall(long nr, ...)
     va_end(args);
     if (nr == __NR_mprotect)
     {
+        if (fail_refill_protect && (void *)a[0] == lost)
+        {
+            errno = ENOMEM;
+            return -1;
+        }
         struct area v = area_of((void *)a[0]);
         assert(!v.inode || v.perms[2] != 'x' || !(a[2] & PROT_WRITE));
         if (execmod_denied((char *)a[0], a[1], a[2]))
@@ -279,6 +290,11 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
             return MAP_FAILED;
         }
     }
+    if (fail_refill && lost && addr == lost)
+    {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
     return __real_mmap(addr, len, prot, flags, fd, off);
 }
 
@@ -295,6 +311,7 @@ void *__wrap_mremap(void *addr, size_t old, size_t new, int flags, ...)
     {
         /* the kernel may fail after it has removed the destination */
         if (lose_mapping) assert(!munmap(to, new));
+        lost = to;
         errno = ENOMEM;
         return MAP_FAILED;
     }
@@ -652,6 +669,31 @@ static void test_lost_mapping(void)
     assert(call((char *)view->base + thunk + 0x100) == 200);
 }
 
+/* a destination that cannot be put back ends the process */
+static void test_no_recovery(void)
+{
+    int i, status;
+    pid_t child;
+
+    for (i = 0; i < 3; i++)
+    {
+        assert((child = fork()) >= 0);
+        if (!child)
+        {
+            struct file_view *view = load(0, 0, TRUE);
+
+            lose_mapping = fail_mremap = 1;
+            if (i == 1) fail_refill_protect = 1;
+            else fail_refill = 1;
+            if (i == 2) load(0, 0, TRUE);
+            else set_protection(view, page(view, 2), 0x1000, PAGE_READWRITE);
+            _exit(0);
+        }
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == ABORTED);
+    }
+}
+
 /* an image aligned below the host page size keeps anonymous code */
 static void test_sub_host_page(void)
 {
@@ -727,7 +769,7 @@ static void test_execmod_rule(void)
 static const struct { const char *name; void (*func)(void); } tests[] =
 {
     T(execmod_rule), T(clean), T(relocated), T(protect), T(server_write), T(running), T(noexec_storage),
-    T(no_memory), T(lost_mapping), T(amd64_program), T(i386_program), T(unknown_program), T(disabled), T(not_disabled),
+    T(no_memory), T(lost_mapping), T(no_recovery), T(amd64_program), T(i386_program), T(unknown_program), T(disabled), T(not_disabled),
     T(native_dll),
 };
 
