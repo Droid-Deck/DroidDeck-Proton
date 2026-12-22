@@ -47,6 +47,9 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-let-the-emulator-write-protect-
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-data.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-free-the-emulator-stack-of-exited-threads.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-code.patch"
+if [ -f "$root/protonfixes/upscalers.py" ]; then
+  (cd "$root/protonfixes" && apply "$root/patches/protonfixes/clean-tracked-files-without-the-manifest.patch")
+fi
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
