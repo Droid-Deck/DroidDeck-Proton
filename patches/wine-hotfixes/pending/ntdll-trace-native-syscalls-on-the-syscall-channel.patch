@@ -1,0 +1,25 @@
+Subject: [PATCH] ntdll: Trace native system calls on the syscall channel.
+
+The handler runs for every Linux system call an anti-cheat module makes. The seh
+channel is part of a standard game log, so one launch wrote over 100000 of these
+lines and pushed the useful ones out.
+
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -92,6 +92,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(unwind);
+ WINE_DECLARE_DEBUG_CHANNEL(seh);
++WINE_DECLARE_DEBUG_CHANNEL(syscall);
+ 
+ #include "dwarf.h"
+ 
+@@ -3145,7 +3146,7 @@
+         struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
+         int err = errno;
+ 
+-        TRACE_(seh)( "handling native syscall.\n" );
++        TRACE_(syscall)( "handling native syscall.\n" );
+         if (libc_addr >= 0x700100000000 && (RIP_sig(ucontext) >> 32) > 0x7000)
+             prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000,
+                    max( 0x7fffffff0000, libc_addr + libc_size ) - 0x700100000000, &thread_data->syscall_dispatch );
