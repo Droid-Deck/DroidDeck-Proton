@@ -24,14 +24,10 @@ Taken from https://github.com/GameNative/proton-wine/pull/42
 ---
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -4452,10 +4452,16 @@
+@@ -4452,10 +4452,12 @@
          NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
      }
  #ifdef __aarch64__
-+    /* the cpu area sits past the read-only kernel stack guard region, so release the
-+     * view from its base; free through a local so the write-back leaves no dangling
-+     * pointer in the teb, which signal_arm64.c reads on live threads
-+     */
      if (teb->ChpeV2CpuAreaInfo)
      {
 +        void *base = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;
