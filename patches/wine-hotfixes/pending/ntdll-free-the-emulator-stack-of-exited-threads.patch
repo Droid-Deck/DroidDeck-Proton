@@ -1,0 +1,40 @@
+From 0d3d74b0e55d549316992288317bd6ac76f7207d Mon Sep 17 00:00:00 2001
+From: davidluogj <d.d.david.luo.1990@gmail.com>
+Date: Fri, 25 Sep 2026 15:29:56 +0000
+Subject: [PATCH] ntdll: Release the arm64ec emulator stack from its view base.
+
+virtual_free_teb() releases teb->ChpeV2CpuAreaInfo with a zero size, which
+NtFreeVirtualMemory() only accepts at the exact view base. Since
+virtual_alloc_thread_stack() keeps the first kernel_stack_guard_size bytes of a
+guard_page == FALSE stack read-only, init_thread_stack() places the cpu area
+past them, so that address is never the view base: the release always fails
+with STATUS_FREE_VM_NOT_AT_BASE, and the return value is discarded.
+
+Every thread therefore leaked its emulator stack, 1MB after the rounding in
+virtual_alloc_thread_stack(). On Android arm64ec with a game creating 35-50
+short-lived threads per second this leaked ~108 mappings per second and killed
+the process at vm.max_map_count (65530) after about 11 minutes, either freezing
+it in an unresolvable fault loop or failing a mapping call outright. With this
+change the mapping count stays flat across 64000 thread exits.
+
+Upstream is unaffected: it has no guard page here and puts the cpu area at the
+view base.
+
+Taken from https://github.com/GameNative/proton-wine/pull/42
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4452,10 +4452,12 @@
+         NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
+     }
+ #ifdef __aarch64__
+     if (teb->ChpeV2CpuAreaInfo)
+     {
++        void *base = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;
+         size = 0;
+-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
++        NtFreeVirtualMemory( GetCurrentProcess(), &base, &size, MEM_RELEASE );
++        teb->ChpeV2CpuAreaInfo = NULL;
+     }
+ #endif
+     if (thread_data->kernel_stack)
