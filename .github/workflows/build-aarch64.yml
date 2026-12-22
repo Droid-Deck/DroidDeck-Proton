@@ -330,6 +330,7 @@ jobs:
           has dlls/ntdll/unix/virtual.c "if (!(alloc_type & MEM_RESERVE) || (alloc_type & MEM_REPLACE_PLACEHOLDER))"
           has dlls/ntdll/unix/virtual.c "void *base = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;"
           has dlls/mfplat/mediatype.c "size = &format_size;" 2
+          has dlls/ntdll/unix/virtual.c "low_win64 ? limit_4g - 1 : get_wow_user_space_limit()"
           exit $fail
 
   verify:
