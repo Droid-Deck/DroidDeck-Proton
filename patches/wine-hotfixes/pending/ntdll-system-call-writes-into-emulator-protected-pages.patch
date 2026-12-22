@@ -76,7 +76,7 @@ index 785dd4b..4da2b19 100644
 +    ULONG rva = page - (const char *)view->base, i;
 +
 +    if (!(view->protect & SEC_IMAGE) || !(get_unix_prot( get_host_page_vprot( view->base )) & PROT_READ)) return FALSE;
-+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
 +        dos->e_lfanew > host_page_size - sizeof(*nt)) return FALSE;
 +    nt = (const IMAGE_NT_HEADERS *)((const char *)view->base + dos->e_lfanew);
 +    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;

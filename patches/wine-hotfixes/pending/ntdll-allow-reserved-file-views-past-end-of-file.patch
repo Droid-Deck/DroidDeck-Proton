@@ -131,7 +131,7 @@ index a3a5005..785dd4b 100644
  
 -    TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
 -    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close, FALSE );
-+    TRACE( "handle=%p size=%lx file size=%lx offset=%s\n", handle, size, map_size,
++    TRACE( "handle=%p size=%lx file size=%lx offset=%s\n", handle, size, (SIZE_T)map_size,
 +           wine_dbgstr_longlong(offset.QuadPart) );
 +    res = map_file_into_view( view, unix_handle, 0, map_size, offset.QuadPart, vprot, needs_close, FALSE );
      if (res == STATUS_SUCCESS)
