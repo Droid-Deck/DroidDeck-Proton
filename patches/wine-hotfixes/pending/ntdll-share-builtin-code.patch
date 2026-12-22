@@ -36,7 +36,7 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
      if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
      set_page_vprot( base, size, vprot );
  
-@@ -2313,6 +2316,40 @@
+@@ -2313,6 +2316,51 @@
  }
  
  
@@ -47,14 +47,25 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
 +{
 +#ifdef MREMAP_FIXED
 +    char *copy = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    BOOL ret = FALSE;
 +
 +    if (copy == MAP_FAILED) return FALSE;
 +    memcpy( copy, base, size );
-+    if (!host_mprotect( copy, size, unix_prot ) &&
-+        mremap( copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) != MAP_FAILED) return TRUE;
++    if (!host_mprotect( copy, size, unix_prot ))
++    {
++        if (mremap( copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) != MAP_FAILED) return TRUE;
++        /* a failed move may already have unmapped the destination */
++        if (anon_mmap_tryfixed( base, size, PROT_READ | PROT_WRITE, 0 ) != MAP_FAILED)
++        {
++            memcpy( base, copy, size );
++            ret = !host_mprotect( base, size, unix_prot );
++        }
++    }
 +    munmap( copy, size );
-+#endif
++    return ret;
++#else
 +    return FALSE;
++#endif
 +}
 +
 +/* SELinux refuses to make a written file page executable again, so code leaves the file
@@ -77,7 +88,7 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
  /***********************************************************************
   *           mprotect_exec
   *
-@@ -2320,6 +2357,7 @@
+@@ -2320,6 +2368,7 @@
   */
  static inline int mprotect_exec( void *base, size_t size, int unix_prot )
  {
@@ -85,7 +96,16 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
      if ((unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC) && keeps_host_exec( base, size ) &&
          !host_mprotect( base, size, unix_prot | PROT_EXEC ))
          return 0;
-@@ -3104,6 +3142,7 @@
+@@ -2372,6 +2421,8 @@
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
++    /* moving shared code can fail, do it before the new protection is recorded */
++    if (!unshare_code( base, size, get_unix_prot( vprot ))) return FALSE;
+     set_page_write_trap( base, size, 0 );
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
+@@ -3104,6 +3155,7 @@
              ERR( "out of memory for %p-%p\n", base, base + size );
              return STATUS_NO_MEMORY;
          }
@@ -93,7 +113,7 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
          new_view->base    = base + size;
          new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
          new_view->protect = view->protect;
-@@ -3819,6 +3858,90 @@
+@@ -3819,6 +3871,92 @@
      return st->st_dev == dll_device;
  }
  
@@ -133,6 +153,8 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
 +    if (mremap( ptr, file_size, file_size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) == MAP_FAILED)
 +    {
 +        munmap( ptr, file_size );
++        /* a failed move may already have unmapped the destination */
++        anon_mmap_tryfixed( base, file_size, PROT_READ | PROT_WRITE, 0 );
 +        return FALSE;
 +    }
 +    if (!view->shared_code_size) view->shared_code = base;
@@ -184,7 +206,7 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
  static BOOL map_builtin_data( struct file_view *view, int fd, const IMAGE_SECTION_HEADER *sec,
                                SIZE_T file_start, SIZE_T file_size, SIZE_T align_mask )
  {
-@@ -4085,7 +4208,7 @@
+@@ -4085,7 +4223,7 @@
      char *header_end;
      char *ptr = view->base;
      SIZE_T header_size, header_map_size, total_size = view->size;
@@ -193,7 +215,7 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
      SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
      INT_PTR delta;
  
-@@ -4095,6 +4218,7 @@
+@@ -4095,6 +4233,7 @@
  
      if (fstat( fd, &st )) return STATUS_INVALID_IMAGE_FORMAT;
      if (builtin_data) builtin_data = builtin_data_file( &st );
@@ -201,7 +223,7 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
      header_size = min( image_info->header_size, st.st_size );
      header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
  #ifndef __aarch64__
-@@ -4219,6 +4343,9 @@
+@@ -4219,6 +4358,9 @@
          if (builtin_data && end >= file_start && end <= st.st_size &&
              map_builtin_data( view, fd, &sec[i], file_start, file_size, align_mask ))
              continue;
@@ -211,7 +233,7 @@ Wine installation. WINE_DISABLE_SHARED_CODE=1 turns it off.
          if (sec[i].PointerToRawData < st.st_size &&
              end <= ((st.st_size + sector_align) & ~sector_align) &&
              end >= file_start && cache_fd != -1)
-@@ -4296,6 +4423,11 @@
+@@ -4296,6 +4438,11 @@
              IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
              IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
  

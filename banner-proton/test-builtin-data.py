@@ -78,6 +78,12 @@ static void exercise(size_t size)
     pid_t child;
 
     s.VirtualAddress = s.PointerToRawData = s.SizeOfRawData = size;
+    if (size < sysconf(_SC_PAGESIZE))
+    {
+        s.Characteristics = data;
+        assert(!map_builtin_data(&view, backing, &s, size, size, size - 1));
+        return;
+    }
     view.size = 3 * size;
     view.base = mmap(NULL, view.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(view.base != MAP_FAILED);
@@ -141,6 +147,10 @@ int main(void)
 {
     backing = open("data", O_RDWR | O_CREAT | O_EXCL, 0600);
     assert(backing >= 0);
+#ifdef __aarch64__
+    host_page_size = sysconf(_SC_PAGESIZE);
+    host_page_mask = host_page_size - 1;
+#endif
     check_location();
     exercise(4096);
     exercise(16384);
@@ -180,7 +190,7 @@ WCHAR WINAPI RtlUpcaseUnicodeChar(WCHAR c) { return c; }
 #define DELTA 0x7650000
 static const ULONGLONG preferred = 0x180000000;
 static SIZE_T align, text, thunk, data, idata, reloc_rva;
-static int image, fail_exec_map, fail_mremap, denied;
+static int image, fail_exec_map, fail_mremap, lose_mapping, good_moves, denied;
 static BOOL counts_written;  /* qemu-user reports no written pages, every file page counts as written then */
 
 /* ---- the host ---- */
@@ -272,10 +282,19 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
     return __real_mmap(addr, len, prot, flags, fd, off);
 }
 
-void *__wrap_mremap(void *addr, size_t old, size_t new, int flags, void *to)
+void *__wrap_mremap(void *addr, size_t old, size_t new, int flags, ...)
 {
-    if (fail_mremap)
+    va_list args;
+    void *to;
+
+    va_start(args, flags);
+    to = va_arg(args, void *);
+    va_end(args);
+    if (fail_mremap && good_moves) good_moves--;
+    else if (fail_mremap)
     {
+        /* the kernel may fail after it has removed the destination */
+        if (lose_mapping) assert(!munmap(to, new));
         errno = ENOMEM;
         return MAP_FAILED;
     }
@@ -416,10 +435,13 @@ static struct file_view *load(SIZE_T delta, USHORT machine, BOOL builtin)
         assert(value == preferred + delta + 0x1000 * i);
     }
     for (i = text; i < data; i += 0x1000) assert(!strcmp(area_of((char *)view->base + i).perms, "r-xp"));
-    assert(!strcmp(area_of((char *)view->base + data).perms, "r--p"));
+    /* below the host page size, the data shares its page with writable sections */
+    if (align >= sysconf(_SC_PAGESIZE)) assert(!strcmp(area_of((char *)view->base + data).perms, "r--p"));
     assert(!denied);
     return view;
 }
+
+static BOOL sub_host_page(void) { return align < sysconf(_SC_PAGESIZE); }
 
 static char *page(struct file_view *view, int i) { return (char *)view->base + text + i * 0x1000; }
 
@@ -452,7 +474,14 @@ static void test_relocated(void)
     struct file_view *view = load(DELTA, 0, TRUE);
     int i;
 
-    for (i = 0; i < TEXT_PAGES; i++) assert(is_file(page(view, i)) == (i == 0 || i == 2 || i == 5));
+    for (i = 0; i < TEXT_PAGES; i++)
+    {
+        /* relocations copy whole host pages */
+        SIZE_T mask = ~(SIZE_T)(sysconf(_SC_PAGESIZE) - 1), host_page = (text + i * 0x1000) & mask;
+        BOOL written = host_page == (target(0) & mask) || host_page == (target(1) & mask) ||
+                       host_page == ((target(1) + 7) & mask);
+        assert(is_file(page(view, i)) == !written);
+    }
     assert(is_file((char *)view->base + thunk));
     for (i = 0; i < TEXT_PAGES; i++) assert(!is_file(page(view, i)) || !area_of(page(view, i)).anon);
     assert(!set_protection(view, page(view, 3), 0x1000, PAGE_READWRITE));
@@ -572,15 +601,67 @@ static void test_noexec_storage(void)
 
 static void test_no_memory(void)
 {
+    static const ULONG refused[] = {PAGE_READWRITE, PAGE_NOACCESS};
     struct file_view *view;
+    BYTE vprot;
+    int i;
 
     fail_mremap = 1;
     assert(!code_in_file(load(DELTA, 0, TRUE)));
     fail_mremap = 0;
     view = load(0, 0, TRUE);
     fail_mremap = 1;
-    assert(set_protection(view, page(view, 2), 0x1000, PAGE_READWRITE) == STATUS_ACCESS_DENIED);
-    assert(is_file(page(view, 2)) && call(page(view, 2) + 0x100) == 102);
+    vprot = get_page_vprot(page(view, 2));
+    for (i = 0; i < ARRAY_SIZE(refused); i++)
+    {
+        assert(set_protection(view, page(view, 2), 0x1000, refused[i]) == STATUS_ACCESS_DENIED);
+        /* what Wine reports is still what the host applies */
+        assert(get_page_vprot(page(view, 2)) == vprot);
+        assert(!strcmp(area_of(page(view, 2)).perms, "r-xp"));
+        assert(is_file(page(view, 2)) && call(page(view, 2) + 0x100) == 102);
+    }
+    fail_mremap = 0;
+    assert(!set_protection(view, page(view, 2), 0x1000, PAGE_READWRITE));
+    assert(!code_in_file(view) && area_of(page(view, 2)).perms[1] == 'w');
+}
+
+/* a move that fails after removing its destination must not leave a hole */
+static void test_lost_mapping(void)
+{
+    struct file_view *view;
+    int i, moves;
+
+    lose_mapping = 1;
+    /* fail at the first section, at the second, then at a relocated page */
+    for (moves = 0; moves <= 2; moves++)
+    {
+        fail_mremap = 1;
+        good_moves = moves;
+        view = load(DELTA, 0, TRUE);
+        assert(!good_moves);
+        /* a lost relocated page is restored by hand and the rest stays shared */
+        assert((view->shared_code_size != 0) == (moves > 0));
+    }
+    fail_mremap = 0;
+    view = load(0, 0, TRUE);
+    fail_mremap = 1;
+    assert(!set_protection(view, page(view, 2), 0x1000, PAGE_READWRITE));
+    assert(!code_in_file(view));
+    assert(!set_protection(view, page(view, 2), 0x1000, PAGE_EXECUTE_READ));
+    for (i = 0; i < TEXT_PAGES; i++) assert(call(page(view, i) + 0x100) == 100 + i);
+    assert(call((char *)view->base + thunk + 0x100) == 200);
+}
+
+/* an image aligned below the host page size keeps anonymous code */
+static void test_sub_host_page(void)
+{
+    struct file_view *view = load(DELTA, 0, TRUE);
+    int i;
+
+    assert(!code_in_file(view));
+    assert(!set_protection(view, page(view, 2), 0x1000, PAGE_READWRITE));
+    assert(!set_protection(view, page(view, 2), 0x1000, PAGE_EXECUTE_READ));
+    for (i = 0; i < TEXT_PAGES; i++) assert(call(page(view, i) + 0x100) == 100 + i);
 }
 
 static void check_anonymous(void)
@@ -633,7 +714,7 @@ static void test_native_dll(void)
 /* the host rule these tests rely on: without the copy, written file code cannot run again */
 static void test_execmod_rule(void)
 {
-    char *p = __real_mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE, image, text);
+    char *p = __real_mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE, image, 0);
 
     assert(p != MAP_FAILED);
     if (counts_written) assert(!host_mprotect(p, 0x1000, PROT_READ | PROT_EXEC));
@@ -646,13 +727,13 @@ static void test_execmod_rule(void)
 static const struct { const char *name; void (*func)(void); } tests[] =
 {
     T(execmod_rule), T(clean), T(relocated), T(protect), T(server_write), T(running), T(noexec_storage),
-    T(no_memory), T(amd64_program), T(i386_program), T(unknown_program), T(disabled), T(not_disabled),
+    T(no_memory), T(lost_mapping), T(amd64_program), T(i386_program), T(unknown_program), T(disabled), T(not_disabled),
     T(native_dll),
 };
 
 static BOOL host_counts_written(void)
 {
-    char *p = __real_mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE, image, text);
+    char *p = __real_mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE, image, 0);
     BOOL ret;
 
     assert(p != MAP_FAILED);
@@ -680,6 +761,8 @@ int main(void)
         counts_written = host_counts_written();
         for (j = 0; j < ARRAY_SIZE(tests); j++)
         {
+            /* the mapping cases need sections aligned to host pages */
+            if (sub_host_page() && tests[j].func != test_execmod_rule) continue;
             assert((child = fork()) >= 0);
             if (!child)
             {
@@ -689,6 +772,18 @@ int main(void)
             assert(waitpid(child, &status, 0) == child);
             printf("%s code %s, %#lx alignment\n", status ? "FAILED" : "ok", tests[j].name, (long)align);
             fflush(stdout);
+            if (status) return 1;
+        }
+        if (sub_host_page())
+        {
+            assert((child = fork()) >= 0);
+            if (!child)
+            {
+                test_sub_host_page();
+                _exit(0);
+            }
+            assert(waitpid(child, &status, 0) == child);
+            printf("%s code sub_host_page, %#lx alignment\n", status ? "FAILED" : "ok", (long)align);
             if (status) return 1;
         }
     }
