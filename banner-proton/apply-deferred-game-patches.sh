@@ -46,6 +46,7 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-wow64-system-call-writes-into-e
 apply "$root/patches/wine-hotfixes/pending/ntdll-let-the-emulator-write-protect-code-pages.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-data.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-free-the-emulator-stack-of-exited-threads.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-code.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
