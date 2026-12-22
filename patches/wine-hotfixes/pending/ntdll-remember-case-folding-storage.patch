@@ -29,15 +29,17 @@ index f4af990..cd15817 100644
  static BOOLEAN dir_folds_case( int root_fd, const char *dir, int fd )
  {
      struct statfs stfs;
-@@ -1294,6 +1297,7 @@ static BOOLEAN dir_folds_case( int root_fd, const char *dir, int fd )
+@@ -1294,6 +1297,9 @@ static BOOLEAN dir_folds_case( int root_fd, const char *dir, int fd )
      }
      if (changed && !fstat( fd, &st ) && !fstatat( root_fd, flipped, &folded, 0 ))
          ret = st.st_dev == folded.st_dev && st.st_ino == folded.st_ino;
-+    if (ret) __atomic_store_n( &folding_volume, st.st_dev, __ATOMIC_RELAXED );
++    /* a link named in the other case says nothing about the rest of the volume */
++    if (ret && !fstatat( root_fd, flipped, &folded, AT_SYMLINK_NOFOLLOW ) && !S_ISLNK( folded.st_mode ))
++        __atomic_store_n( &folding_volume, st.st_dev, __ATOMIC_RELAXED );
      free( flipped );
      return ret;
  }
-@@ -1360,8 +1364,14 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
+@@ -1360,8 +1366,14 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
      BOOLEAN sens = TRUE;
      struct statfs stfs;
      struct stat st;
