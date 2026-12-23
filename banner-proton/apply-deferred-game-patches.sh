@@ -12,6 +12,7 @@ apply "$root/patches/wine-hotfixes/pending/server-android-shared-storage-owner.p
 apply "$root/patches/wine-hotfixes/pending/server-directory-users-ace.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-i386-recover-lost-wake-on-address.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-android-storage-case-insensitive.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-remember-case-folding-storage.patch"
 apply "$root/patches/game-patches/dirt-telemetry-sendto-closed-socket.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-wow64-exe-preferred-base.patch"
 apply "$root/patches/wine-hotfixes/pending/winebuild-arm64x-import-thunk-hotpatch.patch"
@@ -56,6 +57,7 @@ if [ -f "$root/protonfixes/upscalers.py" ]; then
   (cd "$root/protonfixes" && apply "$root/patches/protonfixes/clean-tracked-files-without-the-manifest.patch")
 fi
 apply "$root/patches/wine-hotfixes/pending/ntdll-server-reuse-closed-timers.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-trace-native-syscalls-on-the-syscall-channel.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-keep-low-based-dlls-below-4g-in-64-bit-processes.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
