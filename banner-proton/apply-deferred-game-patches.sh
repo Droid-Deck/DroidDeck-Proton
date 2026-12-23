@@ -50,6 +50,7 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-data.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-free-the-emulator-stack-of-exited-threads.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-code.patch"
 apply "$root/patches/wine-hotfixes/pending/mfplat-accept-a-null-size-for-media-formats.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-sleep-when-yields-stay-empty.patch"
 if [ -f "$root/protonfixes/upscalers.py" ]; then
   (cd "$root/protonfixes" && apply "$root/patches/protonfixes/clean-tracked-files-without-the-manifest.patch")
 fi
