@@ -12,6 +12,7 @@ apply "$root/patches/wine-hotfixes/pending/server-android-shared-storage-owner.p
 apply "$root/patches/wine-hotfixes/pending/server-directory-users-ace.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-i386-recover-lost-wake-on-address.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-android-storage-case-insensitive.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-remember-case-folding-storage.patch"
 apply "$root/patches/game-patches/dirt-telemetry-sendto-closed-socket.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-wow64-exe-preferred-base.patch"
 apply "$root/patches/wine-hotfixes/pending/winebuild-arm64x-import-thunk-hotpatch.patch"
