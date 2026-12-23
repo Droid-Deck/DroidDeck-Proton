@@ -1,0 +1,48 @@
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2036,6 +2036,7 @@
+     ProcessWineGrantAdminToken = 1002,
+     ProcessWineUnixDebuggerPid = 1100,
+     ProcessWineUnixPid = 1101,
++    ProcessWineHybridChildMachine = 1102,
+ #endif
+ } PROCESSINFOCLASS;
+ 
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -77,6 +77,8 @@
+ static ULONG execute_flags = MEM_EXECUTE_OPTION_DISABLE;
+ 
+ static UINT process_error_mode;
++/* machine to start ARM64X programs with, when an ARM64 process stands in for an x86-64 one */
++static USHORT hybrid_child_machine;
+ ULONG process_cookie = 0xdeadbeef;
+ 
+ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
+@@ -774,8 +776,11 @@
+     if (!machine)
+     {
+         machine = pe_info.machine;
+-        if (is_arm64ec() && pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
+-            machine = main_image_info.Machine;
++        if (pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
++        {
++            if (hybrid_child_machine) machine = hybrid_child_machine;
++            else if (is_arm64ec()) machine = main_image_info.Machine;
++        }
+     }
+     if (!(startup_info = create_startup_info( attr.ObjectName, process_flags, params, &pe_info, &startup_info_size )))
+         goto done;
+@@ -1962,6 +1967,12 @@
+         SERVER_END_REQ;
+         return ret;
+ 
++    case ProcessWineHybridChildMachine:
++        if (size != sizeof(USHORT)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (handle != NtCurrentProcess()) return STATUS_INVALID_PARAMETER;
++        hybrid_child_machine = *(const USHORT *)info;
++        return STATUS_SUCCESS;
++
+     case ProcessWineGrantAdminToken:
+         SERVER_START_REQ( grant_process_admin_token )
+         {

@@ -1,0 +1,55 @@
+Subject: [PATCH] upscalers: Clean tracked files without the online manifest
+
+A launch without an upscaler removes the Streamline files of an earlier
+one, and downloaded the whole manifest only to look up the name of their
+section. The name is a constant, so take it from the table. Offline, the
+old files are now removed too.
+
+diff --git a/upscalers.py b/upscalers.py
+index b2fa69f..8e3ffcc 100644
+--- a/upscalers.py
++++ b/upscalers.py
+@@ -192,17 +192,19 @@ def __get_fsr4_dlls(version: str = 'default') -> dict[str, dict]:
+     return __get_entries(entries)
+ 
+ 
++__components = {
++    'dlss': (__get_dlss_dlls, __dlss_section),
++    'xess': (__get_xess_dlls, __xess_section),
++    'fsr4': (__get_fsr4_dlls, __fsr4_section),
++    'ffx3': (__get_ffx3_dlls, __ffx3_section),
++    'ffx4': (__get_ffx4_dlls, __ffx4_section),
++    'optiscaler': (__get_opti_files, __opti_section),
++    'streamline': (__get_nvsl_files, __nvsl_section),
++}
++
++
+ def __get_items(name: str, version: str) -> tuple[dict[str, dict] | tuple[str, dict], str]:
+-    components = {
+-        'dlss': (__get_dlss_dlls, __dlss_section),
+-        'xess': (__get_xess_dlls, __xess_section),
+-        'fsr4': (__get_fsr4_dlls, __fsr4_section),
+-        'ffx3': (__get_ffx3_dlls, __ffx3_section),
+-        'ffx4': (__get_ffx4_dlls, __ffx4_section),
+-        'optiscaler': (__get_opti_files, __opti_section),
+-        'streamline': (__get_nvsl_files, __nvsl_section),
+-    }
+-    get_items, section = components[name]
++    get_items, section = __components[name]
+     try:
+         items = get_items(version)
+     except Exception as e:
+@@ -699,10 +701,10 @@ def clean_tracked_files(
+     compat_dir: str,
+     prefix_dir: str,
+ ) -> bool:
+-    try:
+-        _, section = __get_items(name, 'default')
+-    except Exception:
++    # Runs on every launch without an upscaler, so it must not need the online manifest
++    if name not in __components:
+         return False
++    _, section = __components[name]
+ 
+     log.info(f'Cleaning {name} files.')
+ 
