@@ -48,6 +48,7 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-data.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-free-the-emulator-stack-of-exited-threads.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-code.patch"
 apply "$root/patches/wine-hotfixes/pending/mfplat-accept-a-null-size-for-media-formats.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-server-reuse-closed-timers.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
