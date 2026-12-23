@@ -66,14 +66,6 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +    {
 +        now = idle_yield_clock();
 +        if (now - last_yield > IDLE_YIELD_GAP_NS) run_start = now;
-+        else if (now - run_start >= IDLE_YIELD_SPIN_NS)
-+        {
-+            struct timespec ts = { 0, sleep_ns };
-+
-+            nanosleep( &ts, NULL );
-+            last_yield = idle_yield_clock();
-+            return STATUS_NO_YIELD_PERFORMED;
-+        }
 +    }
 +
      ret = getrusage( RUSAGE_THREAD, &u1 );
@@ -84,7 +76,15 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 -    if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw) return STATUS_NO_YIELD_PERFORMED;
 +    if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw)
 +    {
-+        last_yield = now;
++        if (sleep_ns)
++        {
++            if (now - run_start >= IDLE_YIELD_SPIN_NS)
++            {
++                struct timespec ts = { 0, sleep_ns };
++                nanosleep( &ts, NULL );
++            }
++            last_yield = idle_yield_clock();
++        }
 +        return STATUS_NO_YIELD_PERFORMED;
 +    }
 +    last_yield = 0;
