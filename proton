@@ -892,8 +892,9 @@ class CompatData:
         try:
             if not os.path.isdir(user_dir) or os.path.exists(marker):
                 return
-            shutil.rmtree(cache_dir, ignore_errors=True)
-            os.makedirs(cache_dir, exist_ok=True)
+            if os.path.isdir(cache_dir):
+                shutil.rmtree(cache_dir)
+            os.makedirs(cache_dir)
             open(marker, "w").close()
         except OSError as e:
             log("Could not clear the FEX code cache: " + str(e))
