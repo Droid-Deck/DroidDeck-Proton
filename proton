@@ -885,6 +885,19 @@ class CompatData:
     def path(self, d):
         return self.base_dir + d
 
+    def drop_fex_cache_with_runtime_code(self):
+        user_dir = self.prefix_dir + "drive_c/users/steamuser"
+        cache_dir = user_dir + "/AppData/Local/fex-emu/DiskCache"
+        marker = cache_dir + "/no-runtime-code"
+        try:
+            if not os.path.isdir(user_dir) or os.path.exists(marker):
+                return
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            os.makedirs(cache_dir, exist_ok=True)
+            open(marker, "w").close()
+        except OSError as e:
+            log("Could not clear the FEX code cache: " + str(e))
+
     def remove_tracked_files(self):
         if not file_exists(self.tracked_files_file, follow_symlinks=True):
             log("Prefix has no tracked_files??")
@@ -3147,6 +3160,11 @@ class Session:
 
         if platform.machine() == 'aarch64':
             self.env.setdefault("FEX_DISKCACHE", "1")
+            if "FEX_DISKCACHEANONCACHING" not in self.env:
+                # Code a game's own JIT writes rarely matches at the next launch, so its entries only
+                # pile up, and every process of the game loads the whole index into memory.
+                self.env["FEX_DISKCACHEANONCACHING"] = "0"
+                g_compatdata.drop_fex_cache_with_runtime_code()
             if os.environ.get("SteamGameId", 0) == "1167630": # Teardown
                 # https://github.com/microsoft/mimalloc/issues/958
                 self.env["MIMALLOC_DISABLE_REDIRECT"] = "1"
