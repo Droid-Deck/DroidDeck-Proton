@@ -1,0 +1,555 @@
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Subject: [PATCH] ntdll, server: Reuse closed private timers without a server request.
+
+Some engines and language runtimes sleep for a fraction of a millisecond by
+creating a waitable timer, setting it, waiting for it and closing it. Each
+such sleep cost four server requests, and a game with idle worker threads
+does it thousands of times a second.
+
+create_timer now returns the in-process sync fd with the handle, and a timer
+that only its creating handle has ever referred to is kept when that handle
+is closed, as events already are. The server also publishes whether the timer
+is still armed: an armed one, or one set with a callback, is closed as before.
+set_timer no longer counts as sharing the timer. A reused timer reads as never
+set until it is set again.
+---
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -661,7 +661,8 @@
+     LONG           refcount;  /* reference count of the sync object */
+     int            fd;        /* unix file descriptor */
+     unsigned int   access;    /* handle access rights */
+-    unsigned short type;      /* enum inproc_sync_type as short to save space */
++    unsigned char  type;      /* enum inproc_sync_type as char to save space */
++    unsigned char  reused;    /* parked timer handed out again and not set yet */
+     unsigned short closed;    /* fd has been closed but sync is still referenced */
+     unsigned int   serial;    /* id of this cache entry for keep_inproc_sync, 0 if none */
+     unsigned int   shm_idx;
+@@ -732,6 +733,7 @@
+     cache->fd = sync->fd;
+     cache->access = sync->access;
+     cache->type = sync->type;
++    cache->reused = 0;
+     cache->closed = sync->closed;
+     while (!(cache->serial = InterlockedIncrement( &next_inproc_sync_serial ))) ;
+     cache->shm_idx = sync->shm_idx;
+@@ -825,6 +827,7 @@
+     assert( wine_server_ptr_handle(fd_handle) == handle );
+     sync->access = access;
+     sync->type = type;
++    sync->reused = 0;
+     sync->closed = 0;
+     sync->serial = 0;
+     sync->shm_idx = do_esync() ? shm_idx : 0;
+@@ -972,6 +975,7 @@
+ #define PARKED_EVENTS 32
+ 
+ static HANDLE parked_events[2][PARKED_EVENTS];
++static HANDLE parked_timers[2][PARKED_EVENTS];
+ static const UINT64 *event_marks;
+ 
+ void init_event_marks( int fd )
+@@ -991,6 +995,7 @@
+     if (!event_marks || !sync->mark) return 0;
+     word = __atomic_load_n( &event_marks[sync->mark], __ATOMIC_SEQ_CST );
+     if ((word >> 32) != sync->tag || (word & EVENT_MARK_CLOSED)) return -1;
++    if (word & EVENT_MARK_ARMED) return 0;
+     *manual = !!(word & EVENT_MARK_MANUAL);
+     return !!(word & EVENT_MARK_PRIVATE);
+ }
+@@ -999,6 +1004,7 @@
+ {
+     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry ), i;
+     struct inproc_sync *cache;
++    HANDLE (*parked)[PARKED_EVENTS] = NULL;
+     unsigned short closed = 0;
+     BOOL manual;
+ 
+@@ -1011,8 +1017,10 @@
+         release_inproc_sync( cache );
+         return -1;
+     }
+-    if (cache->type != INPROC_SYNC_EVENT || cache->access != EVENT_ALL_ACCESS ||
+-        event_mark_state( cache, &manual ) <= 0 ||
++    if (cache->type == INPROC_SYNC_EVENT && cache->access == EVENT_ALL_ACCESS) parked = parked_events;
++    /* the server only marks internal syncs that belong to a timer */
++    else if (cache->type == INPROC_SYNC_INTERNAL && cache->access == TIMER_ALL_ACCESS) parked = parked_timers;
++    if (!parked || event_mark_state( cache, &manual ) <= 0 ||
+         !__atomic_compare_exchange_n( &cache->closed, &closed, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+     {
+         release_inproc_sync( cache );
+@@ -1022,7 +1030,7 @@
+     {
+         for (i = 0; i < PARKED_EVENTS; i++)
+         {
+-            if (InterlockedCompareExchangePointer( &parked_events[manual][i], handle, 0 )) continue;
++            if (InterlockedCompareExchangePointer( &parked[manual][i], handle, 0 )) continue;
+             release_inproc_sync( cache );
+             return 1;
+         }
+@@ -1032,7 +1040,7 @@
+     return 0;
+ }
+ 
+-static HANDLE take_parked_event( BOOL manual, BOOL state )
++static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
+ {
+     unsigned int entry, idx, i;
+     struct inproc_sync *cache;
+@@ -1042,8 +1050,8 @@
+ 
+     for (i = 0; i < PARKED_EVENTS; i++)
+     {
+-        if (!__atomic_load_n( &parked_events[manual][i], __ATOMIC_RELAXED )) continue;
+-        if (!(handle = InterlockedExchangePointer( &parked_events[manual][i], 0 ))) continue;
++        if (!__atomic_load_n( &parked[i], __ATOMIC_RELAXED )) continue;
++        if (!(handle = InterlockedExchangePointer( &parked[i], 0 ))) continue;
+         idx = inproc_sync_handle_to_index( handle, &entry );
+         cache = &inproc_sync_cache[entry][idx];
+         if ((mark = event_mark_state( cache, &type )) < 0)
+@@ -1066,12 +1074,26 @@
+         }
+         else if (state) linux_set_event_obj( cache->fd, NULL );
+         else linux_reset_event_obj( cache->fd, NULL );
++        cache->reused = (cache->type == INPROC_SYNC_INTERNAL);
+         __atomic_store_n( &cache->closed, 0, __ATOMIC_SEQ_CST );
+         return handle;
+     }
+     return 0;
+ }
+ 
++/* a reused timer must look new until it is set: the server still has the state its last use left */
++static BOOL is_reused_timer( HANDLE handle, BOOL clear )
++{
++    struct inproc_sync *cache = get_cached_inproc_sync( handle );
++    BOOL ret;
++
++    if (!cache) return FALSE;
++    if (clear) ret = __atomic_exchange_n( &cache->reused, 0, __ATOMIC_SEQ_CST );
++    else ret = __atomic_load_n( &cache->reused, __ATOMIC_SEQ_CST );
++    release_inproc_sync( cache );
++    return ret;
++}
++
+ void *begin_close_inproc_sync( HANDLE handle )
+ {
+     struct inproc_sync *cache;
+@@ -1512,7 +1534,7 @@
+         (!attr || (attr->Length == sizeof(*attr) && !attr->RootDirectory && !attr->ObjectName &&
+                    !(attr->Attributes & ~(OBJ_OPENIF | OBJ_CASE_INSENSITIVE)) &&
+                    !attr->SecurityDescriptor && !attr->SecurityQualityOfService)) &&
+-        (*handle = take_parked_event( type == NotificationEvent, state )))
++        (*handle = take_parked_sync( parked_events[type == NotificationEvent], state )))
+         return STATUS_SUCCESS;
+     if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
+@@ -2580,23 +2602,47 @@
+     unsigned int ret;
+     data_size_t len;
+     struct object_attributes *objattr;
++    struct inproc_sync sync;
++    BOOL inproc = !do_fsync() && inproc_device_fd >= 0 && event_marks && access == TIMER_ALL_ACCESS &&
++        (!attr || (attr->Length == sizeof(*attr) && !attr->RootDirectory && !attr->ObjectName &&
++                   !(attr->Attributes & ~(OBJ_OPENIF | OBJ_CASE_INSENSITIVE)) &&
++                   !attr->SecurityDescriptor && !attr->SecurityQualityOfService));
++    sigset_t sigset;
+ 
+     TRACE( "access %#x, name %s, type %u\n", access,
+            attr ? debugstr_us(attr->ObjectName) : "(null)", type );
+ 
+     *handle = 0;
+     if (type != NotificationTimer && type != SynchronizationTimer) return STATUS_INVALID_PARAMETER;
++    if (inproc && (*handle = take_parked_sync( parked_timers[type == NotificationTimer], FALSE )))
++        return STATUS_SUCCESS;
+     if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
++    if (inproc) server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+     SERVER_START_REQ( create_timer )
+     {
+         req->access  = access;
+         req->manual  = (type == NotificationTimer);
++        req->inproc_sync = inproc;
+         wine_server_add_data( req, objattr, len );
+         ret = wine_server_call( req );
+         *handle = wine_server_ptr_handle( reply->handle );
++        if (reply->inproc_type)
++        {
++            receive_inproc_sync( *handle, reply->inproc_type, reply->inproc_access, reply->inproc_shm_idx,
++                                 reply->inproc_mark, reply->inproc_tag, &sync );
++            if (sync.fd < 0 || (do_esync() && !sync.shm_idx)) release_inproc_sync( &sync );
++            else
++            {
++                unsigned int tries = 64;
++
++                while (tries-- && is_closing_inproc_sync( *handle )) sched_yield();
++                release_inproc_sync( cache_inproc_sync( *handle, &sync ) );
++            }
++        }
+     }
+     SERVER_END_REQ;
++    if (inproc) server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+ 
+     free( objattr );
+     return ret;
+@@ -2638,9 +2684,13 @@
+                             void *arg, BOOLEAN resume, ULONG period, BOOLEAN *state )
+ {
+     unsigned int ret = STATUS_SUCCESS;
++    BOOL reused;
+ 
+     TRACE( "(%p,%p,%p,%p,%08x,0x%08x,%p)\n", handle, when, callback, arg, resume, period, state );
+ 
++    if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
++    reused = is_reused_timer( handle, TRUE );
++
+     SERVER_START_REQ( set_timer )
+     {
+         req->handle   = wine_server_obj_handle( handle );
+@@ -2648,6 +2698,7 @@
+         req->expire   = when->QuadPart;
+         req->callback = wine_server_client_ptr( callback );
+         req->arg      = wine_server_client_ptr( arg );
++        req->reused   = reused;
+         ret = wine_server_call( req );
+         if (state) *state = reply->signaled;
+     }
+@@ -2668,11 +2719,13 @@
+ 
+     TRACE( "handle %p, state %p\n", handle, state );
+ 
++    if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
++
+     SERVER_START_REQ( cancel_timer )
+     {
+         req->handle = wine_server_obj_handle( handle );
+         ret = wine_server_call( req );
+-        if (state) *state = reply->signaled;
++        if (state) *state = reply->signaled && !is_reused_timer( handle, FALSE );
+     }
+     SERVER_END_REQ;
+     return ret;
+@@ -2695,6 +2748,7 @@
+     {
+     case TimerBasicInformation:
+         if (len < sizeof(TIMER_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
+ 
+         SERVER_START_REQ( get_timer_info )
+         {
+@@ -2703,6 +2757,11 @@
+             /* convert server time to absolute NTDLL time */
+             basic_info->RemainingTime.QuadPart = reply->when;
+             basic_info->TimerState = reply->signaled;
++            if (is_reused_timer( handle, FALSE ))
++            {
++                basic_info->RemainingTime.QuadPart = 0;
++                basic_info->TimerState = FALSE;
++            }
+         }
+         SERVER_END_REQ;
+ 
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -2933,14 +2933,18 @@
+     struct request_header __header;
+     unsigned int access;
+     int          manual;
++    int          inproc_sync;
+     /* VARARG(objattr,object_attributes); */
+-    char __pad_20[4];
+ };
+ struct create_timer_reply
+ {
+     struct reply_header __header;
+     obj_handle_t handle;
+-    char __pad_12[4];
++    int          inproc_type;
++    unsigned int inproc_access;
++    unsigned int inproc_shm_idx;
++    unsigned int inproc_mark;
++    unsigned int inproc_tag;
+ };
+ 
+ 
+@@ -2969,7 +2973,7 @@
+     client_ptr_t callback;
+     client_ptr_t arg;
+     int          period;
+-    char __pad_44[4];
++    int          reused;
+ };
+ struct set_timer_reply
+ {
+@@ -6435,6 +6439,7 @@
+ #define EVENT_MARK_PRIVATE   1
+ #define EVENT_MARK_MANUAL    2
+ #define EVENT_MARK_CLOSED    4
++#define EVENT_MARK_ARMED     8
+ #define EVENT_MARKS_TOKEN    0x7eadeef1
+ 
+ enum fsync_type
+@@ -7566,6 +7571,6 @@
+     struct release_kept_inproc_sync_reply release_kept_inproc_sync_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 941
++#define SERVER_PROTOCOL_VERSION 942
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/handle.c b/server/handle.c
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -482,8 +482,8 @@
+ }
+ 
+ /* retrieve the object corresponding to a handle, incrementing its refcount */
+-struct object *get_handle_obj( struct process *process, obj_handle_t handle,
+-                               unsigned int access, const struct object_ops *ops )
++static struct object *find_handle_obj( struct process *process, obj_handle_t handle,
++                               unsigned int access, const struct object_ops *ops, int share )
+ {
+     struct handle_entry *entry;
+     struct object *obj;
+@@ -496,7 +496,7 @@
+             return NULL;
+         }
+         obj = entry->ptr;
+-        if (obj->private_slot) share_event_mark( obj->private_slot, 0 );
++        if (share && obj->private_slot) share_event_mark( obj->private_slot, 0 );
+         if (ops && (obj->ops != ops))
+         {
+             set_error( STATUS_OBJECT_TYPE_MISMATCH );  /* not the right type */
+@@ -516,6 +516,19 @@
+     return grab_object( obj );
+ }
+ 
++struct object *get_handle_obj( struct process *process, obj_handle_t handle,
++                               unsigned int access, const struct object_ops *ops )
++{
++    return find_handle_obj( process, handle, access, ops, 1 );
++}
++
++/* same as get_handle_obj, for requests that keep no reference to the object */
++struct object *peek_handle_obj( struct process *process, obj_handle_t handle,
++                                unsigned int access, const struct object_ops *ops )
++{
++    return find_handle_obj( process, handle, access, ops, 0 );
++}
++
+ /* retrieve the access rights of a given handle */
+ unsigned int get_handle_access( struct process *process, obj_handle_t handle )
+ {
+diff --git a/server/handle.h b/server/handle.h
+--- a/server/handle.h
++++ b/server/handle.h
+@@ -41,6 +41,8 @@
+ extern unsigned int close_handle( struct process *process, obj_handle_t handle );
+ extern struct object *get_handle_obj( struct process *process, obj_handle_t handle,
+                                       unsigned int access, const struct object_ops *ops );
++extern struct object *peek_handle_obj( struct process *process, obj_handle_t handle,
++                                      unsigned int access, const struct object_ops *ops );
+ extern unsigned int get_handle_access( struct process *process, obj_handle_t handle );
+ extern obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, struct process *dst,
+                                       unsigned int access, unsigned int attr, unsigned int options );
+diff --git a/server/object.c b/server/object.c
+--- a/server/object.c
++++ b/server/object.c
+@@ -592,6 +592,12 @@
+     __atomic_and_fetch( &event_marks[idx], ~(uint64_t)EVENT_MARK_PRIVATE, __ATOMIC_SEQ_CST );
+ }
+ 
++void arm_event_mark( unsigned int idx, int armed )
++{
++    if (armed) __atomic_or_fetch( &event_marks[idx], EVENT_MARK_ARMED, __ATOMIC_SEQ_CST );
++    else __atomic_and_fetch( &event_marks[idx], ~(uint64_t)EVENT_MARK_ARMED, __ATOMIC_SEQ_CST );
++}
++
+ static void free_event_mark( unsigned int idx )
+ {
+     __atomic_store_n( &event_marks[idx], EVENT_MARK_CLOSED, __ATOMIC_SEQ_CST );
+diff --git a/server/object.h b/server/object.h
+--- a/server/object.h
++++ b/server/object.h
+@@ -252,6 +252,7 @@
+ extern int get_event_marks_fd(void);
+ extern unsigned int alloc_event_mark( int manual, unsigned int *tag );
+ extern void share_event_mark( unsigned int idx, int closed );
++extern void arm_event_mark( unsigned int idx, int armed );
+ extern int get_inproc_device_fd(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
+ extern int send_inproc_sync_fd( struct object *obj, obj_handle_t handle, unsigned int *shm_idx );
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2325,9 +2325,15 @@
+ @REQ(create_timer)
+     unsigned int access;        /* wanted access rights */
+     int          manual;        /* manual reset */
++    int          inproc_sync;
+     VARARG(objattr,object_attributes); /* object attributes */
+ @REPLY
+     obj_handle_t handle;        /* handle to the timer */
++    int          inproc_type;
++    unsigned int inproc_access;
++    unsigned int inproc_shm_idx;
++    unsigned int inproc_mark;
++    unsigned int inproc_tag;
+ @END
+ 
+ 
+@@ -2348,6 +2354,7 @@
+     client_ptr_t callback;      /* callback function */
+     client_ptr_t arg;           /* callback argument */
+     int          period;        /* timer period in ms */
++    int          reused;        /* first use of a handle that ntdll kept from an earlier timer */
+ @REPLY
+     int          signaled;      /* was the timer signaled before this call ? */
+ @END
+@@ -4501,6 +4508,7 @@
+ #define EVENT_MARK_PRIVATE   1
+ #define EVENT_MARK_MANUAL    2
+ #define EVENT_MARK_CLOSED    4
++#define EVENT_MARK_ARMED     8
+ #define EVENT_MARKS_TOKEN    0x7eadeef1
+ 
+ enum fsync_type
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -1308,9 +1308,15 @@
+ C_ASSERT( sizeof(struct rename_key_request) == 16 );
+ C_ASSERT( offsetof(struct create_timer_request, access) == 12 );
+ C_ASSERT( offsetof(struct create_timer_request, manual) == 16 );
++C_ASSERT( offsetof(struct create_timer_request, inproc_sync) == 20 );
+ C_ASSERT( sizeof(struct create_timer_request) == 24 );
+ C_ASSERT( offsetof(struct create_timer_reply, handle) == 8 );
+-C_ASSERT( sizeof(struct create_timer_reply) == 16 );
++C_ASSERT( offsetof(struct create_timer_reply, inproc_type) == 12 );
++C_ASSERT( offsetof(struct create_timer_reply, inproc_access) == 16 );
++C_ASSERT( offsetof(struct create_timer_reply, inproc_shm_idx) == 20 );
++C_ASSERT( offsetof(struct create_timer_reply, inproc_mark) == 24 );
++C_ASSERT( offsetof(struct create_timer_reply, inproc_tag) == 28 );
++C_ASSERT( sizeof(struct create_timer_reply) == 32 );
+ C_ASSERT( offsetof(struct open_timer_request, access) == 12 );
+ C_ASSERT( offsetof(struct open_timer_request, attributes) == 16 );
+ C_ASSERT( offsetof(struct open_timer_request, rootdir) == 20 );
+@@ -1322,6 +1328,7 @@
+ C_ASSERT( offsetof(struct set_timer_request, callback) == 24 );
+ C_ASSERT( offsetof(struct set_timer_request, arg) == 32 );
+ C_ASSERT( offsetof(struct set_timer_request, period) == 40 );
++C_ASSERT( offsetof(struct set_timer_request, reused) == 44 );
+ C_ASSERT( sizeof(struct set_timer_request) == 48 );
+ C_ASSERT( offsetof(struct set_timer_reply, signaled) == 8 );
+ C_ASSERT( sizeof(struct set_timer_reply) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -1258,12 +1258,18 @@
+ {
+     fprintf( stderr, " access=%08x", req->access );
+     fprintf( stderr, ", manual=%d", req->manual );
++    fprintf( stderr, ", inproc_sync=%d", req->inproc_sync );
+     dump_varargs_object_attributes( ", objattr=", cur_size );
+ }
+ 
+ static void dump_create_timer_reply( const struct create_timer_reply *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", inproc_type=%d", req->inproc_type );
++    fprintf( stderr, ", inproc_access=%08x", req->inproc_access );
++    fprintf( stderr, ", inproc_shm_idx=%08x", req->inproc_shm_idx );
++    fprintf( stderr, ", inproc_mark=%08x", req->inproc_mark );
++    fprintf( stderr, ", inproc_tag=%08x", req->inproc_tag );
+ }
+ 
+ static void dump_open_timer_request( const struct open_timer_request *req )
+@@ -1286,6 +1292,7 @@
+     dump_uint64( ", callback=", &req->callback );
+     dump_uint64( ", arg=", &req->arg );
+     fprintf( stderr, ", period=%d", req->period );
++    fprintf( stderr, ", reused=%d", req->reused );
+ }
+ 
+ static void dump_set_timer_reply( const struct set_timer_reply *req )
+diff --git a/server/timer.c b/server/timer.c
+--- a/server/timer.c
++++ b/server/timer.c
+@@ -155,7 +155,11 @@
+         timer->when -= (abstime_t)timer->period * 10000;
+         timer->timeout = add_timeout_user( abstime_to_timeout(timer->when), timer_callback, timer );
+     }
+-    else timer->timeout = NULL;
++    else
++    {
++        timer->timeout = NULL;
++        if (timer->obj.private_slot) arm_event_mark( timer->obj.private_slot, 0 );
++    }
+ 
+     timer->signaled = 1;
+     signal_sync( timer->sync );
+@@ -170,6 +174,7 @@
+     {
+         remove_timeout_user( timer->timeout );
+         timer->timeout = NULL;
++        if (timer->obj.private_slot) arm_event_mark( timer->obj.private_slot, 0 );
+     }
+     if (timer->thread)
+     {
+@@ -195,9 +200,14 @@
+     timer->period   = period;
+     timer->callback = callback;
+     timer->arg      = arg;
+-    if (callback) timer->thread = (struct thread *)grab_object( current );
+-    if (expire != TIMEOUT_INFINITE)
+-        timer->timeout = add_timeout_user( expire, timer_callback, timer );
++    if (callback)
++    {
++        timer->thread = (struct thread *)grab_object( current );
++        if (timer->obj.private_slot) share_event_mark( timer->obj.private_slot, 0 );
++    }
++    if (expire != TIMEOUT_INFINITE &&
++        (timer->timeout = add_timeout_user( expire, timer_callback, timer )) && timer->obj.private_slot)
++        arm_event_mark( timer->obj.private_slot, 1 );
+     return signaled;
+ }
+ 
+@@ -245,6 +255,13 @@
+         else
+             reply->handle = alloc_handle_no_access_check( current->process, timer,
+                                                           req->access, objattr->attributes );
++        if (reply->handle && req->inproc_sync &&
++            (reply->inproc_type = send_inproc_sync_fd( &timer->obj, reply->handle, &reply->inproc_shm_idx )))
++        {
++            reply->inproc_access = get_handle_access( current->process, reply->handle );
++            if (!name.len && !root && !sd && !(objattr->attributes & OBJ_INHERIT))
++                reply->inproc_mark = timer->obj.private_slot = alloc_event_mark( req->manual, &reply->inproc_tag );
++        }
+         release_object( timer );
+     }
+ 
+@@ -265,9 +282,10 @@
+ {
+     struct timer *timer;
+ 
+-    if ((timer = (struct timer *)get_handle_obj( current->process, req->handle,
+-                                                 TIMER_MODIFY_STATE, &timer_ops )))
++    if ((timer = (struct timer *)peek_handle_obj( current->process, req->handle,
++                                                  TIMER_MODIFY_STATE, &timer_ops )))
+     {
++        if (req->reused) timer->signaled = 0;
+         reply->signaled = set_timer( timer, req->expire, req->period, req->callback, req->arg );
+         release_object( timer );
+     }
+@@ -278,8 +296,8 @@
+ {
+     struct timer *timer;
+ 
+-    if ((timer = (struct timer *)get_handle_obj( current->process, req->handle,
+-                                                 TIMER_MODIFY_STATE, &timer_ops )))
++    if ((timer = (struct timer *)peek_handle_obj( current->process, req->handle,
++                                                  TIMER_MODIFY_STATE, &timer_ops )))
+     {
+         reply->signaled = cancel_timer( timer );
+         release_object( timer );

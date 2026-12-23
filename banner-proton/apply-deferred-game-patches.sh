@@ -55,6 +55,7 @@ if [ -f "$root/protonfixes/upscalers.py" ]; then
   (cd "$root/protonfixes" && apply "$root/patches/protonfixes/clean-tracked-files-without-the-manifest.patch")
 fi
 apply "$root/patches/wine-hotfixes/pending/ntdll-sleep-when-yields-stay-empty.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-server-reuse-closed-timers.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
