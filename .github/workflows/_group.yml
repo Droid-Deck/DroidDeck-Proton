@@ -363,6 +363,15 @@ jobs:
           mkdir -p /home/runner/grp
           banner-proton/ci.sh pack /home/runner/grp/$GROUP.tar.zst '${{ inputs.pack_exclude }}' '${{ inputs.pack_keep }}'
 
+      - name: Upload group output
+        if: steps.make.outputs.done == 'true' && inputs.group == 'fex'
+        uses: actions/upload-artifact@v4
+        with:
+          name: group-fex
+          path: /home/runner/grp/fex.tar.zst
+          compression-level: 0
+          retention-days: 7
+
       - name: Save group output
         if: steps.make.outputs.done == 'true' && inputs.group != 'assemble'
         uses: actions/cache/save@v4
