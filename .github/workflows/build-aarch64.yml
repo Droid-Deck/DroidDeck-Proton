@@ -284,6 +284,8 @@ jobs:
           has dlls/ntdll/unix/syscall.c "ntdll_arm64ec_sync_syscall_dispatch"
           has dlls/ntdll/unix/env.c "map_nls_file_as_view"
           has dlls/ntdll/unix/virtual.c "map_image_init_ntdll_dispatchers"
+          has programs/services/services.c "process = desktop ? take_prestarted_process(path) : NULL;"
+          has dlls/sechost/service.c "SetEnvironmentVariableW( L\"WINE_SERVICE_PIPE\", NULL );"
           has dlls/ntdll/unix/virtual.c "copy_arm64ec_hybrid_pointers( view, nt, dir, image_info->map_addr );"
           has dlls/ntdll/unix/virtual.c "(is_machine_64bit( image_info->machine ) && (!disable_exe_aslr"
           has dlls/ntdll/unix/virtual.c "cache_fd = open_image_cache( nt_name, fd, &st, sec, nt->FileHeader.NumberOfSections,"
