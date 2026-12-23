@@ -45,10 +45,12 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-apply-cross-process-emulator-wo
 apply "$root/patches/wine-hotfixes/pending/ntdll-notify-the-emulator-of-current-process-writes.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-wow64-system-call-writes-into-emulator-protected-pages.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-let-the-emulator-write-protect-code-pages.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-start-x64-children-of-the-arm64-steam-stub.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-data.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-free-the-emulator-stack-of-exited-threads.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-code.patch"
 apply "$root/patches/wine-hotfixes/pending/mfplat-accept-a-null-size-for-media-formats.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-sleep-when-yields-stay-empty.patch"
 if [ -f "$root/protonfixes/upscalers.py" ]; then
   (cd "$root/protonfixes" && apply "$root/patches/protonfixes/clean-tracked-files-without-the-manifest.patch")
 fi
