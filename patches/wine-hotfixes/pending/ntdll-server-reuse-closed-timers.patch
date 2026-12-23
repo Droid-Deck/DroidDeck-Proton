@@ -16,16 +16,16 @@ set until it is set again.
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -661,7 +661,8 @@
-     LONG           refcount;  /* reference count of the sync object */
+@@ -662,7 +662,8 @@
      int            fd;        /* unix file descriptor */
      unsigned int   access;    /* handle access rights */
--    unsigned short type;      /* enum inproc_sync_type as short to save space */
-+    unsigned char  type;      /* enum inproc_sync_type as char to save space */
+     unsigned short type;      /* enum inproc_sync_type as short to save space */
+-    unsigned short closed;    /* fd has been closed but sync is still referenced */
++    unsigned char  closed;    /* fd has been closed but sync is still referenced */
 +    unsigned char  reused;    /* parked timer handed out again and not set yet */
-     unsigned short closed;    /* fd has been closed but sync is still referenced */
      unsigned int   serial;    /* id of this cache entry for keep_inproc_sync, 0 if none */
      unsigned int   shm_idx;
+     unsigned int   mark;
 @@ -732,6 +733,7 @@
      cache->fd = sync->fd;
      cache->access = sync->access;
@@ -58,14 +58,16 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
      *manual = !!(word & EVENT_MARK_MANUAL);
      return !!(word & EVENT_MARK_PRIVATE);
  }
-@@ -999,6 +1004,7 @@
+@@ -999,7 +1004,8 @@
  {
      unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry ), i;
      struct inproc_sync *cache;
+-    unsigned short closed = 0;
 +    HANDLE (*parked)[PARKED_EVENTS] = NULL;
-     unsigned short closed = 0;
++    unsigned char closed = 0;
      BOOL manual;
  
+     if (!event_marks) return 0;
 @@ -1011,8 +1017,10 @@
          release_inproc_sync( cache );
          return -1;
