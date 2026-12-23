@@ -31,6 +31,7 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-futex-entry-pool.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-fill-hybrid-pointers-in-image-copies.patch"
 apply "$root/patches/wine-hotfixes/pending/winebus-preserve-signal-handlers-when-initializing-sdl.patch"
 apply "$root/patches/wine-hotfixes/pending/services-windows-pipe-timeout.patch"
+apply "$root/patches/wine-hotfixes/pending/services-start-processes-early.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-fixed-allocations-above-host-address-limit.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-keep-libc-in-native-syscall-dispatch-range.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-treat-syscalls-from-host-code-as-native.patch"
@@ -48,6 +49,9 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-data.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-free-the-emulator-stack-of-exited-threads.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-share-builtin-code.patch"
 apply "$root/patches/wine-hotfixes/pending/mfplat-accept-a-null-size-for-media-formats.patch"
+if [ -f "$root/protonfixes/upscalers.py" ]; then
+  (cd "$root/protonfixes" && apply "$root/patches/protonfixes/clean-tracked-files-without-the-manifest.patch")
+fi
 apply "$root/patches/wine-hotfixes/pending/ntdll-server-reuse-closed-timers.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
