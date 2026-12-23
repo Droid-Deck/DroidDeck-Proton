@@ -1,0 +1,52 @@
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Subject: [PATCH] winebus.sys: Sleep between SDL checks while SDL has no device.
+
+SDL_WaitEventTimeout() has nothing to block on without a video driver, so it
+checks for events every millisecond. The SDL bus runs it for as long as a
+prefix is up. Games started by Steam get their controllers through Steam's
+virtual pads, which the SDL bus skips, so the loop has no device to read and
+still wakes 1,000 times a second, about 5% of one core on a Snapdragon 8
+Gen 2.
+
+While the bus has no device, check for new ones every 50 ms instead. With a
+device the wait is unchanged.
+---
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -1420,9 +1420,24 @@
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++/* Without a video driver SDL waits by checking for events every millisecond. */
++#define NO_DEVICE_CHECK_US 50000
++
++static BOOL has_devices(void)
++{
++    BOOL ret;
++
++    pthread_mutex_lock(&sdl_cs);
++    ret = !list_empty(&device_list);
++    pthread_mutex_unlock(&sdl_cs);
++
++    return ret;
++}
++
+ NTSTATUS sdl_bus_wait(void *args)
+ {
+     struct bus_event *result = args;
++    BOOL idle;
+     SDL_Event event;
+ 
+     /* cleanup previously returned event */
+@@ -1431,7 +1446,9 @@
+     do
+     {
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
++        idle = !has_devices();
++        if (pSDL_WaitEventTimeout(&event, idle ? 0 : 10) != 0) process_device_event(&event);
++        else if (idle) usleep(NO_DEVICE_CHECK_US);
+         else check_all_devices_effects_state();
+     } while (event.type != quit_event);
+ 
