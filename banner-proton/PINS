@@ -21,7 +21,7 @@ WINE_TIER2_FOLLOWUPS=""
 # DXVK v3.2.1 and VKD3D-Proton v3.2 (the submodules), with patches/dxvk and patches/vkd3d-proton on top:
 # tools/dxvk/patches and tools/vkd3d-proton/patches of Droid-Deck/DroidDeck at DXVK_PATCHES_REF and VKD3D_PATCHES_REF.
 DXVK_COMMIT=83247ae03db742faee609d31619a86dcdbfe0a3e
-DXVK_PATCHES_REF=b328cefd60cff75c92fb3ea9eb26c8abe1afac45
+DXVK_PATCHES_REF=3d7b00b9a04e2740505837a896a1baaf31765c39
 VKD3D_PATCHES_REF=b328cefd60cff75c92fb3ea9eb26c8abe1afac45
 # FEX: FEX-2612.1 (89de3589), with patches/fex on top: tools/fex/patches of Droid-Deck/DroidDeck at FEX_PATCHES_REF.
 FEX_PATCHES_REF=04a41bb52d317a52adb37a423972174910890a5c
