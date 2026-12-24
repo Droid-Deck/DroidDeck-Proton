@@ -16,12 +16,120 @@ seconds away.
 
 A timer that is closed while a thread waits for it now still ends that wait.
 
+A set or cancel that is still on its way to the server keeps the closed handle
+from being reused for a new timer without the server. Otherwise the new timer
+could be set first and then be replaced by the older request.
+
 WINE_LAZY_TIMERS=0 has the server run every timer.
 ---
+diff --git a/dlls/kernel32/tests/sync.c b/dlls/kernel32/tests/sync.c
+--- a/dlls/kernel32/tests/sync.c
++++ b/dlls/kernel32/tests/sync.c
+@@ -3579,6 +3579,92 @@ static void test_barrier(void)
+     }
+ }
+ 
++struct timer_race
++{
++    HANDLE timer;
++    LONG round, entered, done;
++};
++
++#define TIMER_RACE_ROUNDS 400
++
++static DWORD WINAPI timer_race_thread( void *arg )
++{
++    struct timer_race *race = arg;
++    LARGE_INTEGER due;
++    LONG round;
++
++    due.QuadPart = -60 * (LONGLONG)10000000;
++    for (round = 1; round <= TIMER_RACE_ROUNDS; round++)
++    {
++        while (ReadAcquire( &race->round ) < round) YieldProcessor();
++        InterlockedExchange( &race->entered, round );
++        if (round & 1) CancelWaitableTimer( race->timer );
++        else SetWaitableTimer( race->timer, &due, 0, NULL, NULL, FALSE );
++        InterlockedExchange( &race->done, round );
++    }
++    return 0;
++}
++
++static void test_timer_closed_while_set(void)
++{
++    LARGE_INTEGER due, freq, start, now;
++    int late[2] = {0}, during = 0, reused = 0, i;
++    HANDLE thread, timer, others[64];
++    struct timer_race race = {0};
++    SYSTEM_INFO info;
++    LONG round;
++
++    GetSystemInfo( &info );
++    if (info.dwNumberOfProcessors < 2)
++    {
++        skip( "needs two processors\n" );
++        return;
++    }
++
++    /* handles closed by earlier tests could be reused first */
++    for (i = 0; i < ARRAY_SIZE(others); i++) others[i] = CreateWaitableTimerW( NULL, FALSE, NULL );
++
++    QueryPerformanceFrequency( &freq );
++    thread = CreateThread( NULL, 0, timer_race_thread, &race, 0, NULL );
++    ok( !!thread, "CreateThread failed, error %lu\n", GetLastError() );
++
++    for (round = 1; round <= TIMER_RACE_ROUNDS; round++)
++    {
++        timer = CreateWaitableTimerW( NULL, FALSE, NULL );
++        due.QuadPart = -60 * (LONGLONG)10000000;
++        SetWaitableTimer( timer, &due, 0, NULL, NULL, FALSE );
++        CancelWaitableTimer( timer );
++
++        race.timer = timer;
++        InterlockedExchange( &race.round, round );
++        while (ReadAcquire( &race.entered ) < round) YieldProcessor();
++        QueryPerformanceCounter( &start );
++        do QueryPerformanceCounter( &now );
++        while (now.QuadPart - start.QuadPart < (round % 8 + 1) * 5 * freq.QuadPart / 1000000);
++        if (ReadAcquire( &race.done ) < round) during++;
++
++        /* the call in progress must not reach a new timer with the same handle */
++        CloseHandle( timer );
++        timer = CreateWaitableTimerW( NULL, FALSE, NULL );
++        if (timer == race.timer) reused++;
++        due.QuadPart = -2000;
++        SetWaitableTimer( timer, &due, 0, NULL, NULL, FALSE );
++        if (WaitForSingleObject( timer, 100 )) late[round & 1]++;
++
++        while (ReadAcquire( &race.done ) < round) YieldProcessor();
++        CloseHandle( timer );
++    }
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++    for (i = 0; i < ARRAY_SIZE(others); i++) CloseHandle( others[i] );
++
++    trace( "closed during %d of %d calls, handle reused %d times, a set reached the new timer %d times, a cancel %d times\n",
++           during, TIMER_RACE_ROUNDS, reused, late[0], late[1] );
++    /* a thread that is preempted before its call has looked up the handle reaches the new timer on Windows too */
++    ok( late[0] + late[1] <= max( during / 20, 4 ), "%d of %d calls reached a timer created later\n",
++        late[0] + late[1], during );
++}
++
+ START_TEST(sync)
+ {
+     char **argv;
+@@ -3641,6 +3727,7 @@ START_TEST(sync)
+     test_event();
+     test_semaphore();
+     test_waitable_timer();
++    test_timer_closed_while_set();
+     test_iocp_callback();
+     test_timer_queue();
+     test_WaitForSingleObject();
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -975,14 +975,160 @@ static HANDLE parked_events[2][PARKED_EVENTS];
+@@ -975,14 +975,154 @@ static HANDLE parked_events[2][PARKED_EVENTS];
  static HANDLE parked_timers[2][PARKED_EVENTS];
  static const UINT64 *event_marks;
  
@@ -30,6 +138,8 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 + * waits for it without a request. Before anything else uses the timer, the server takes it over until the
 + * handle is closed. */
 +#define LAZY_TIMER_MAX (10 * (LONGLONG)TICKSPERSEC)
++/* ntsync takes nanoseconds, a timeout of thousands of years overflows and ends at once */
++#define LAZY_TIMER_MAX_SLEEP (3600 * (LONGLONG)TICKSPERSEC)
 +
 +static UINT64 *lazy_timers;
 +
@@ -101,45 +211,35 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +    return (word & LAZY_TIMER_ARMED) && lazy_timer_left( word, now ) <= 0;
 +}
 +
-+static BOOL set_lazy_timer( HANDLE handle, LONGLONG when, BOOLEAN *state )
++static BOOL set_lazy_timer( const struct inproc_sync *sync, LONGLONG when, BOOLEAN *signaled )
 +{
-+    struct inproc_sync *sync;
 +    UINT64 *timer, word, due;
-+    BOOL ret = FALSE, signaled;
 +    ULONGLONG now;
 +
-+    if (!lazy_timers || when > 0 || when < -LAZY_TIMER_MAX) return FALSE;
-+    if (!(sync = get_cached_inproc_sync( handle ))) return FALSE;
++    if (when > 0 || when < -LAZY_TIMER_MAX) return FALSE;
 +    /* a waiting thread sleeps until the old due time, only the server can wake it earlier */
-+    while (!ret && (timer = get_lazy_timer( sync, &word )) && !(word & LAZY_TIMER_WAITERS))
++    while ((timer = get_lazy_timer( sync, &word )) && !(word & LAZY_TIMER_WAITERS))
 +    {
 +        now = lazy_timer_clock();
-+        signaled = is_lazy_timer_signaled( word, now );
++        *signaled = is_lazy_timer_signaled( word, now );
 +        /* setting a synchronization timer again leaves it signaled */
-+        if (signaled && !(word & LAZY_TIMER_MANUAL)) break;
++        if (*signaled && !(word & LAZY_TIMER_MANUAL)) break;
 +        due = ((now - when) << LAZY_TIMER_DUE_SHIFT) & LAZY_TIMER_DUE_MASK;
-+        if ((ret = update_lazy_timer( timer, word, (word & ~LAZY_TIMER_DUE_MASK) | LAZY_TIMER_ARMED | due )) && state)
-+            *state = signaled;
++        if (update_lazy_timer( timer, word, (word & ~LAZY_TIMER_DUE_MASK) | LAZY_TIMER_ARMED | due )) return TRUE;
 +    }
-+    release_inproc_sync( sync );
-+    return ret;
++    return FALSE;
 +}
 +
-+static BOOL cancel_lazy_timer( HANDLE handle, BOOLEAN *state )
++static BOOL cancel_lazy_timer( const struct inproc_sync *sync, BOOLEAN *signaled )
 +{
-+    struct inproc_sync *sync;
-+    BOOL ret = FALSE, signaled;
 +    UINT64 *timer, word;
 +
-+    if (!lazy_timers || !(sync = get_cached_inproc_sync( handle ))) return FALSE;
-+    while (!ret && (timer = get_lazy_timer( sync, &word )))
++    while ((timer = get_lazy_timer( sync, &word )))
 +    {
-+        signaled = is_lazy_timer_signaled( word, lazy_timer_clock() );
-+        if ((ret = signaled || update_lazy_timer( timer, word, word & ~(LAZY_TIMER_DUE_MASK | LAZY_TIMER_ARMED) )) && state)
-+            *state = signaled;
++        if ((*signaled = is_lazy_timer_signaled( word, lazy_timer_clock() ))) return TRUE;
++        if (update_lazy_timer( timer, word, word & ~(LAZY_TIMER_DUE_MASK | LAZY_TIMER_ARMED) )) return TRUE;
 +    }
-+    release_inproc_sync( sync );
-+    return ret;
++    return FALSE;
 +}
 +
 +/* make a kept timer look new; returns FALSE if the server still runs it */
@@ -153,7 +253,9 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +    timer = &lazy_timers[LAZY_TIMER_INDEX( sync->mark )];
 +    word = __atomic_load_n( timer, __ATOMIC_SEQ_CST );
 +    if (!is_lazy_timer_of( sync, word )) return FALSE;
-+    if (!update_lazy_timer( timer, word, word & ~(LAZY_TIMER_DUE_MASK | LAZY_TIMER_ARMED | LAZY_TIMER_SERVER) ))
++    /* waiting threads stay counted when the server takes the timer, but none can be left here */
++    if (!update_lazy_timer( timer, word, word & ~(LAZY_TIMER_DUE_MASK | LAZY_TIMER_WAITERS |
++                                                  LAZY_TIMER_ARMED | LAZY_TIMER_SERVER) ))
 +        return FALSE;
 +    /* the server first clears the private flag and then takes the timer */
 +    if (!(__atomic_load_n( mark, __ATOMIC_SEQ_CST ) & EVENT_MARK_PRIVATE))
@@ -183,7 +285,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  }
  
  static int event_mark_state( const struct inproc_sync *sync, BOOL *manual )
-@@ -1042,7 +1188,7 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
+@@ -1042,7 +1182,7 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
      unsigned int entry, idx, i;
      struct inproc_sync *cache;
      HANDLE handle;
@@ -192,7 +294,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
      int mark;
  
      for (i = 0; i < PARKED_EVENTS; i++)
-@@ -1058,13 +1204,17 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
+@@ -1058,13 +1198,17 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
              release_inproc_sync( cache );
              continue;
          }
@@ -212,7 +314,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
          {
              if (state) esync_set_event( cache->fd, cache->shm_idx, NULL );
              else esync_reset_event( cache->fd, cache->shm_idx, NULL );
-@@ -1270,6 +1420,92 @@ int get_inproc_alert_fd(void)
+@@ -1270,6 +1414,92 @@ int get_inproc_alert_fd(void)
      return fd;
  }
  
@@ -291,7 +393,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +
 +        due = word & LAZY_TIMER_ARMED ? lazy_timer_left( word, now ) : TIMEOUT_INFINITE;
 +        due = min( due, left );
-+        sleep.QuadPart = -due;
++        sleep.QuadPart = -min( due, LAZY_TIMER_MAX_SLEEP );
 +        ret = wait_single_sync( sync, alertable, due == TIMEOUT_INFINITE ? NULL : &sleep );
 +        polled = TRUE;
 +        if (ret == STATUS_TIMEOUT) continue;
@@ -305,7 +407,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
                               BOOLEAN alertable, const LARGE_INTEGER *timeout )
  {
-@@ -1278,6 +1514,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+@@ -1278,6 +1508,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
      unsigned int shm_idxs[ARRAY_SIZE(syncs)];
      unsigned short types[ARRAY_SIZE(syncs)];
      NTSTATUS ret;
@@ -313,7 +415,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  
      if (do_fsync()) return fsync_wait_objects( count, handles, type != WaitAll, alertable, timeout );
  
-@@ -1297,6 +1534,14 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+@@ -1297,6 +1528,14 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
          types[i] = syncs[i]->type;
      }
  
@@ -328,7 +430,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
      if (do_esync())
      {
          alert_fd = alertable ? get_inproc_alert_fd() : -1;
-@@ -1328,6 +1573,7 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
+@@ -1328,6 +1567,7 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
      if ((ret = check_signal_access( signal_sync ))) goto done;
  
      if ((ret = get_inproc_sync( wait, INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack_wait, &wait_sync ))) goto done;
@@ -336,22 +438,87 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  
      if (do_esync())
      {
-@@ -2670,6 +2916,7 @@ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC
+@@ -2666,23 +2906,34 @@ NTSTATUS WINAPI NtOpenTimer( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
+ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC_ROUTINE callback,
+                             void *arg, BOOLEAN resume, ULONG period, BOOLEAN *state )
+ {
++    const LONGLONG expire = when->QuadPart;
+     unsigned int ret = STATUS_SUCCESS;
++    struct inproc_sync *sync;
++    BOOLEAN signaled;
  
      TRACE( "(%p,%p,%p,%p,%08x,0x%08x,%p)\n", handle, when, callback, arg, resume, period, state );
  
-+    if (!callback && !resume && !period && set_lazy_timer( handle, when->QuadPart, state )) return STATUS_SUCCESS;
-     if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
+-    if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
++    /* as long as this is held, a handle that is closed cannot be reused for another timer without the server,
++     * which could then be set before the server gets this request */
++    sync = get_cached_inproc_sync( handle );
++    if (!sync && is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
  
-     SERVER_START_REQ( set_timer )
-@@ -2699,6 +2946,7 @@ NTSTATUS WINAPI NtCancelTimer( HANDLE handle, BOOLEAN *state )
+-    SERVER_START_REQ( set_timer )
++    if (!sync || callback || resume || period || !set_lazy_timer( sync, expire, &signaled ))
+     {
+-        req->handle   = wine_server_obj_handle( handle );
+-        req->period   = period;
+-        req->expire   = when->QuadPart;
+-        req->callback = wine_server_client_ptr( callback );
+-        req->arg      = wine_server_client_ptr( arg );
+-        ret = wine_server_call( req );
+-        if (state) *state = reply->signaled;
++        SERVER_START_REQ( set_timer )
++        {
++            req->handle   = wine_server_obj_handle( handle );
++            req->period   = period;
++            req->expire   = expire;
++            req->callback = wine_server_client_ptr( callback );
++            req->arg      = wine_server_client_ptr( arg );
++            ret = wine_server_call( req );
++            signaled = reply->signaled;
++        }
++        SERVER_END_REQ;
+     }
+-    SERVER_END_REQ;
++    if (sync) release_inproc_sync( sync );
++    if (state) *state = signaled;
+ 
+     /* set error but can still succeed */
+     if (resume && ret == STATUS_SUCCESS) return STATUS_TIMER_RESUME_IGNORED;
+@@ -2695,19 +2946,28 @@ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC
+  */
+ NTSTATUS WINAPI NtCancelTimer( HANDLE handle, BOOLEAN *state )
+ {
+-    unsigned int ret;
++    unsigned int ret = STATUS_SUCCESS;
++    struct inproc_sync *sync;
++    BOOLEAN signaled;
  
      TRACE( "handle %p, state %p\n", handle, state );
  
-+    if (cancel_lazy_timer( handle, state )) return STATUS_SUCCESS;
-     if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
+-    if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
++    /* see NtSetTimer */
++    sync = get_cached_inproc_sync( handle );
++    if (!sync && is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
  
-     SERVER_START_REQ( cancel_timer )
+-    SERVER_START_REQ( cancel_timer )
++    if (!sync || !cancel_lazy_timer( sync, &signaled ))
+     {
+-        req->handle = wine_server_obj_handle( handle );
+-        ret = wine_server_call( req );
+-        if (state) *state = reply->signaled;
++        SERVER_START_REQ( cancel_timer )
++        {
++            req->handle = wine_server_obj_handle( handle );
++            ret = wine_server_call( req );
++            signaled = reply->signaled;
++        }
++        SERVER_END_REQ;
+     }
+-    SERVER_END_REQ;
++    if (sync) release_inproc_sync( sync );
++    if (state) *state = signaled;
+     return ret;
+ }
+ 
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
 --- a/include/wine/server_protocol.h
 +++ b/include/wine/server_protocol.h
@@ -409,7 +576,16 @@ diff --git a/server/event.c b/server/event.c
 diff --git a/server/handle.c b/server/handle.c
 --- a/server/handle.c
 +++ b/server/handle.c
-@@ -496,7 +496,7 @@ static struct object *find_handle_obj( struct process *process, obj_handle_t han
+@@ -183,6 +183,8 @@ static void handle_table_destroy( struct object *obj )
+         {
+             if (table->process)
+                 obj->ops->close_handle( obj, table->process, index_to_handle(i) );
++            /* threads that were killed in a wait are still counted as waiting for the timer */
++            if (obj->private_slot) adopt_lazy_timer( obj );
+             release_object_from_handle( obj );
+         }
+     }
+@@ -496,7 +498,7 @@ static struct object *find_handle_obj( struct process *process, obj_handle_t han
              return NULL;
          }
          obj = entry->ptr;
@@ -418,7 +594,7 @@ diff --git a/server/handle.c b/server/handle.c
          if (ops && (obj->ops != ops))
          {
              set_error( STATUS_OBJECT_TYPE_MISMATCH );  /* not the right type */
-@@ -592,7 +592,7 @@ static int set_handle_flags( struct process *process, obj_handle_t handle,
+@@ -592,7 +594,7 @@ static int set_handle_flags( struct process *process, obj_handle_t handle,
          set_error( STATUS_INVALID_HANDLE );
          return -1;
      }
