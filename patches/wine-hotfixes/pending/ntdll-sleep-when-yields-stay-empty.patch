@@ -6,10 +6,11 @@ SwitchToThread() or Sleep( 0 ) in a loop, up to 400,000 times a second. On
 Windows the loop ends its quantum; here sched_yield() returns at once when
 nothing else wants the core, so the core runs at full clock for the wait.
 
-Once a thread has yielded to nobody for 400 us without a break, each further
+Once a thread has yielded to nobody for 4 ms without a break, each further
 empty yield sleeps for 50 us instead. A yield that lets another thread run,
-or 20 us of other work, starts the count again, so short waits for a lock
-are as quick as before. WINE_IDLE_YIELD_SLEEP_US=0 turns it off.
+or 20 us of other work, starts the count again. Waits for a lock, a worker or
+the GPU are mostly over by then: from 400 us on, the sleeps cost a game that
+needs every frame 2-3% of them. WINE_IDLE_YIELD_SLEEP_US=0 turns it off.
 ---
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 --- a/dlls/ntdll/unix/sync.c
@@ -21,9 +22,9 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +#if defined(HAVE_SCHED_YIELD) && defined(RUSAGE_THREAD)
 +
 +/* A yield loop with nothing else to run keeps the core busy at full clock, so once a thread has
-+ * spun like that long enough for any short lock to be over, its yields become short sleeps. */
++ * spun like that for longer than most waits for a worker or the GPU, its yields become short sleeps. */
 +#define IDLE_YIELD_GAP_NS    20000
-+#define IDLE_YIELD_SPIN_NS  400000
++#define IDLE_YIELD_SPIN_NS 4000000
 +
 +static ULONGLONG idle_yield_clock(void)
 +{
