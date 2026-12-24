@@ -9,6 +9,7 @@ import filecmp
 import os
 import re
 import shutil
+import signal
 import errno
 import platform
 import resource
@@ -3192,6 +3193,17 @@ class Session:
             local_env = self.env
         return subprocess.call(args, env=local_env, stderr=self.log_file, stdout=self.log_file)
 
+    def become(self, args):
+        # Python ignores these two, and an ignored signal stays ignored in the program that takes over.
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if self.log_file is not None:
+            os.dup2(self.log_file.fileno(), 1)
+            os.dup2(self.log_file.fileno(), 2)
+        os.execvpe(args[0], args, self.env)
+
     def run(self):
         umu_without_steam = "UMU_ID" in os.environ and os.environ.get("UMU_USE_STEAM") != "1"
         if umu_without_steam:
@@ -3243,16 +3255,19 @@ class Session:
             else:
                 argv = [g_proton.wine_bin, "c:\\windows\\system32\\steam.exe"]
 
-        rc = self.run_proc(adverb + argv + sys.argv[2:] + self.cmdlineappend)
+        command = adverb + argv + sys.argv[2:] + self.cmdlineappend
+        if not remote_debug_proc:
+            self.become(command)
 
-        if remote_debug_proc:
-            remote_debug_proc.kill()
-            try:
-                remote_debug_proc.communicate(timeout=2)
-            except subprocess.TimeoutExpired:
-                log("terminate remote debugger")
-                remote_debug_proc.terminate()
-                remote_debug_proc.communicate()
+        rc = self.run_proc(command)
+
+        remote_debug_proc.kill()
+        try:
+            remote_debug_proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            log("terminate remote debugger")
+            remote_debug_proc.terminate()
+            remote_debug_proc.communicate()
 
         return rc
 
