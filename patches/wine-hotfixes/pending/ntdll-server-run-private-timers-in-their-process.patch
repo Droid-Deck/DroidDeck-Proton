@@ -1,0 +1,665 @@
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Subject: [PATCH] ntdll, server: Run private timers in the process that owns them.
+
+Some engines and language runtimes sleep for a fraction of a millisecond with
+a waitable timer of their own. Closed timers are already reused, but every
+sleep still asked the server to set the timer, and the server had to wake up
+again to signal it.
+
+A timer that only its creating handle has ever referred to now has its due
+time in memory shared with the server. Setting, cancelling and waiting for it
+alone need no request: the waiting thread sleeps until the due time. Before
+anything else uses the timer the server takes it over, until the handle is
+closed. That covers duplicated and inherited handles, waits for several
+objects, absolute due times, periods, callbacks and due times more than ten
+seconds away.
+
+A timer that is closed while a thread waits for it now still ends that wait.
+
+WINE_LAZY_TIMERS=0 has the server run every timer.
+---
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -975,14 +975,160 @@ static HANDLE parked_events[2][PARKED_EVENTS];
+ static HANDLE parked_timers[2][PARKED_EVENTS];
+ static const UINT64 *event_marks;
+ 
++/* Many engines and runtimes sleep by setting a timer of their own and waiting for it. As long as nothing but
++ * its one handle refers to a timer, this process keeps its due time in memory shared with the server and
++ * waits for it without a request. Before anything else uses the timer, the server takes it over until the
++ * handle is closed. */
++#define LAZY_TIMER_MAX (10 * (LONGLONG)TICKSPERSEC)
++
++static UINT64 *lazy_timers;
++
+ void init_event_marks( int fd )
+ {
++    const char *env;
+     void *ptr;
+ 
+     if (fd < 0) return;
+     ptr = mmap( NULL, EVENT_MARK_SLOTS * sizeof(*event_marks), PROT_READ, MAP_SHARED, fd, 0 );
+-    close( fd );
+     if (ptr != MAP_FAILED) event_marks = ptr;
++    env = getenv( "WINE_LAZY_TIMERS" );
++    if (event_marks && (!env || atoi( env )))
++    {
++        ptr = mmap( NULL, EVENT_MARK_SLOTS * sizeof(*lazy_timers), PROT_READ | PROT_WRITE, MAP_SHARED, fd,
++                    EVENT_MARK_SLOTS * sizeof(*event_marks) );
++        if (ptr != MAP_FAILED) lazy_timers = ptr;
++    }
++    close( fd );
++}
++
++/* the clock of the server's timers */
++static ULONGLONG lazy_timer_clock(void)
++{
++    struct timespec ts;
++
++#ifdef CLOCK_MONOTONIC_RAW
++    if (!clock_gettime( CLOCK_MONOTONIC_RAW, &ts ))
++        return ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100;
++#endif
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100;
++}
++
++/* another timer can have the mark by now if the handle was closed */
++static BOOL is_lazy_timer_of( const struct inproc_sync *sync, UINT64 word )
++{
++    return !((word ^ ((UINT64)sync->tag << LAZY_TIMER_TAG_SHIFT)) >> LAZY_TIMER_TAG_SHIFT);
++}
++
++/* returns NULL if the server runs the timer */
++static UINT64 *get_lazy_timer( const struct inproc_sync *sync, UINT64 *word )
++{
++    UINT64 *timer;
++
++    if (!lazy_timers || !sync->mark || sync->type != INPROC_SYNC_INTERNAL) return NULL;
++    timer = &lazy_timers[LAZY_TIMER_INDEX( sync->mark )];
++    *word = __atomic_load_n( timer, __ATOMIC_SEQ_CST );
++    if ((*word & LAZY_TIMER_SERVER) || !is_lazy_timer_of( sync, *word )) return NULL;
++    return timer;
++}
++
++static BOOL update_lazy_timer( UINT64 *timer, UINT64 word, UINT64 new_word )
++{
++    return __atomic_compare_exchange_n( timer, &word, new_word, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
++}
++
++/* ticks until an armed timer is due */
++static LONGLONG lazy_timer_left( UINT64 word, ULONGLONG now )
++{
++    const int unused = 64 - LAZY_TIMER_DUE_BITS;
++
++    return (LONGLONG)(((word >> LAZY_TIMER_DUE_SHIFT) - now) << unused) >> unused;
++}
++
++static BOOL is_lazy_timer_signaled( UINT64 word, ULONGLONG now )
++{
++    return (word & LAZY_TIMER_ARMED) && lazy_timer_left( word, now ) <= 0;
++}
++
++static BOOL set_lazy_timer( HANDLE handle, LONGLONG when, BOOLEAN *state )
++{
++    struct inproc_sync *sync;
++    UINT64 *timer, word, due;
++    BOOL ret = FALSE, signaled;
++    ULONGLONG now;
++
++    if (!lazy_timers || when > 0 || when < -LAZY_TIMER_MAX) return FALSE;
++    if (!(sync = get_cached_inproc_sync( handle ))) return FALSE;
++    /* a waiting thread sleeps until the old due time, only the server can wake it earlier */
++    while (!ret && (timer = get_lazy_timer( sync, &word )) && !(word & LAZY_TIMER_WAITERS))
++    {
++        now = lazy_timer_clock();
++        signaled = is_lazy_timer_signaled( word, now );
++        /* setting a synchronization timer again leaves it signaled */
++        if (signaled && !(word & LAZY_TIMER_MANUAL)) break;
++        due = ((now - when) << LAZY_TIMER_DUE_SHIFT) & LAZY_TIMER_DUE_MASK;
++        if ((ret = update_lazy_timer( timer, word, (word & ~LAZY_TIMER_DUE_MASK) | LAZY_TIMER_ARMED | due )) && state)
++            *state = signaled;
++    }
++    release_inproc_sync( sync );
++    return ret;
++}
++
++static BOOL cancel_lazy_timer( HANDLE handle, BOOLEAN *state )
++{
++    struct inproc_sync *sync;
++    BOOL ret = FALSE, signaled;
++    UINT64 *timer, word;
++
++    if (!lazy_timers || !(sync = get_cached_inproc_sync( handle ))) return FALSE;
++    while (!ret && (timer = get_lazy_timer( sync, &word )))
++    {
++        signaled = is_lazy_timer_signaled( word, lazy_timer_clock() );
++        if ((ret = signaled || update_lazy_timer( timer, word, word & ~(LAZY_TIMER_DUE_MASK | LAZY_TIMER_ARMED) )) && state)
++            *state = signaled;
++    }
++    release_inproc_sync( sync );
++    return ret;
++}
++
++/* make a kept timer look new; returns FALSE if the server still runs it */
++static BOOL reset_lazy_timer( const struct inproc_sync *sync, BOOL *untouched )
++{
++    const UINT64 *mark = &event_marks[sync->mark];
++    UINT64 *timer, word;
++
++    *untouched = FALSE;
++    if (!lazy_timers || sync->type != INPROC_SYNC_INTERNAL) return TRUE;
++    timer = &lazy_timers[LAZY_TIMER_INDEX( sync->mark )];
++    word = __atomic_load_n( timer, __ATOMIC_SEQ_CST );
++    if (!is_lazy_timer_of( sync, word )) return FALSE;
++    if (!update_lazy_timer( timer, word, word & ~(LAZY_TIMER_DUE_MASK | LAZY_TIMER_ARMED | LAZY_TIMER_SERVER) ))
++        return FALSE;
++    /* the server first clears the private flag and then takes the timer */
++    if (!(__atomic_load_n( mark, __ATOMIC_SEQ_CST ) & EVENT_MARK_PRIVATE))
++    {
++        __atomic_or_fetch( timer, LAZY_TIMER_SERVER, __ATOMIC_SEQ_CST );
++        return FALSE;
++    }
++    *untouched = !(word & LAZY_TIMER_SERVER);
++    return TRUE;
++}
++
++/* have the server run a timer that is about to be waited for together with other objects */
++static NTSTATUS hand_over_lazy_timer( HANDLE handle, const struct inproc_sync *sync )
++{
++    NTSTATUS ret;
++    UINT64 word;
++
++    if (!get_lazy_timer( sync, &word )) return STATUS_SUCCESS;
++    SERVER_START_REQ( get_timer_info )
++    {
++        req->handle       = wine_server_obj_handle( handle );
++        req->keep_private = 1;
++        ret = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return ret;
+ }
+ 
+ static int event_mark_state( const struct inproc_sync *sync, BOOL *manual )
+@@ -1042,7 +1188,7 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
+     unsigned int entry, idx, i;
+     struct inproc_sync *cache;
+     HANDLE handle;
+-    BOOL type;
++    BOOL type, untouched;
+     int mark;
+ 
+     for (i = 0; i < PARKED_EVENTS; i++)
+@@ -1058,13 +1204,17 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
+             release_inproc_sync( cache );
+             continue;
+         }
+-        if (!mark)
++        if (!mark || !reset_lazy_timer( cache, &untouched ))
+         {
+             __atomic_store_n( &cache->closed, 0, __ATOMIC_SEQ_CST );
+             NtClose( handle );
+             continue;
+         }
+-        if (do_esync())
++        if (untouched)
++        {
++            /* the sync was never signaled */
++        }
++        else if (do_esync())
+         {
+             if (state) esync_set_event( cache->fd, cache->shm_idx, NULL );
+             else esync_reset_event( cache->fd, cache->shm_idx, NULL );
+@@ -1270,6 +1420,92 @@ int get_inproc_alert_fd(void)
+     return fd;
+ }
+ 
++static NTSTATUS wait_single_sync( const struct inproc_sync *sync, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    int alert_fd;
++
++    if (do_esync())
++    {
++        alert_fd = alertable ? get_inproc_alert_fd() : -1;
++        if (alertable && alert_fd < 0) return STATUS_TOO_MANY_OPENED_FILES;
++        return esync_wait( 1, &sync->fd, &sync->shm_idx, &sync->type, WaitAny, alert_fd, timeout );
++    }
++    alert_fd = alertable ? get_inproc_alert_fd() : 0;
++    return linux_wait_objs( inproc_device_fd, 1, &sync->fd, WaitAny, alert_fd, timeout );
++}
++
++static NTSTATUS wait_lazy_timer( HANDLE handle, const struct inproc_sync *sync, BOOLEAN alertable,
++                                 const LARGE_INTEGER *timeout )
++{
++    UINT64 *timer, word, new_word, counted = 0;
++    BOOL waiting = FALSE, polled = FALSE;
++    LARGE_INTEGER sleep, system_time;
++    ULONGLONG now, end = 0;
++    LONGLONG left, due;
++    NTSTATUS ret;
++
++    if (timeout && timeout->QuadPart == TIMEOUT_INFINITE) timeout = NULL;
++    now = lazy_timer_clock();
++    if (timeout && timeout->QuadPart <= 0)
++    {
++        end = now - (ULONGLONG)timeout->QuadPart;
++        if (end >= TIMEOUT_INFINITE) timeout = NULL;
++    }
++
++    for (;; now = lazy_timer_clock())
++    {
++        timer = get_lazy_timer( sync, &word );
++        if (timer && is_lazy_timer_signaled( word, now ))
++        {
++            new_word = word - counted;
++            if (!(word & LAZY_TIMER_MANUAL)) new_word &= ~(LAZY_TIMER_DUE_MASK | LAZY_TIMER_ARMED);
++            if (new_word != word && !update_lazy_timer( timer, word, new_word )) continue;
++            return STATUS_SUCCESS;
++        }
++
++        if (!timeout) left = TIMEOUT_INFINITE;
++        else if (timeout->QuadPart <= 0) left = end > now ? end - now : 0;
++        else
++        {
++            NtQuerySystemTime( &system_time );
++            left = max( timeout->QuadPart - system_time.QuadPart, 0 );
++        }
++
++        if (!timer)
++        {
++            sleep.QuadPart = -left;
++            return wait_single_sync( sync, alertable, timeout ? &sleep : NULL );
++        }
++        if (!left && (polled || !alertable))
++        {
++            if (counted && !update_lazy_timer( timer, word, word - counted )) continue;
++            return STATUS_TIMEOUT;
++        }
++        if (!waiting)
++        {
++            if ((word & LAZY_TIMER_WAITERS) != LAZY_TIMER_WAITERS)
++            {
++                if (!update_lazy_timer( timer, word, word + LAZY_TIMER_WAITER )) continue;
++                counted = LAZY_TIMER_WAITER;
++            }
++            /* after a failure the handle is closed, and nothing can set the timer any more */
++            else if (!hand_over_lazy_timer( handle, sync )) continue;
++            waiting = TRUE;
++        }
++
++        due = word & LAZY_TIMER_ARMED ? lazy_timer_left( word, now ) : TIMEOUT_INFINITE;
++        due = min( due, left );
++        sleep.QuadPart = -due;
++        ret = wait_single_sync( sync, alertable, due == TIMEOUT_INFINITE ? NULL : &sleep );
++        polled = TRUE;
++        if (ret == STATUS_TIMEOUT) continue;
++
++        while (counted && (timer = get_lazy_timer( sync, &word )))
++            if (update_lazy_timer( timer, word, word - counted )) break;
++        return ret;
++    }
++}
++
+ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                              BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+@@ -1278,6 +1514,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+     unsigned int shm_idxs[ARRAY_SIZE(syncs)];
+     unsigned short types[ARRAY_SIZE(syncs)];
+     NTSTATUS ret;
++    UINT64 word;
+ 
+     if (do_fsync()) return fsync_wait_objects( count, handles, type != WaitAll, alertable, timeout );
+ 
+@@ -1297,6 +1534,14 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+         types[i] = syncs[i]->type;
+     }
+ 
++    if (count == 1 && get_lazy_timer( syncs[0], &word ))
++    {
++        ret = wait_lazy_timer( handles[0], syncs[0], alertable, timeout );
++        release_inproc_sync( syncs[0] );
++        return ret;
++    }
++    for (int i = 0; i < count; ++i) hand_over_lazy_timer( handles[i], syncs[i] );
++
+     if (do_esync())
+     {
+         alert_fd = alertable ? get_inproc_alert_fd() : -1;
+@@ -1328,6 +1573,7 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
+     if ((ret = check_signal_access( signal_sync ))) goto done;
+ 
+     if ((ret = get_inproc_sync( wait, INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack_wait, &wait_sync ))) goto done;
++    hand_over_lazy_timer( wait, wait_sync );
+ 
+     if (do_esync())
+     {
+@@ -2670,6 +2916,7 @@ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC
+ 
+     TRACE( "(%p,%p,%p,%p,%08x,0x%08x,%p)\n", handle, when, callback, arg, resume, period, state );
+ 
++    if (!callback && !resume && !period && set_lazy_timer( handle, when->QuadPart, state )) return STATUS_SUCCESS;
+     if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
+ 
+     SERVER_START_REQ( set_timer )
+@@ -2699,6 +2946,7 @@ NTSTATUS WINAPI NtCancelTimer( HANDLE handle, BOOLEAN *state )
+ 
+     TRACE( "handle %p, state %p\n", handle, state );
+ 
++    if (cancel_lazy_timer( handle, state )) return STATUS_SUCCESS;
+     if (is_parked_inproc_sync( handle )) return STATUS_INVALID_HANDLE;
+ 
+     SERVER_START_REQ( cancel_timer )
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -3000,6 +3000,8 @@ struct get_timer_info_request
+ {
+     struct request_header __header;
+     obj_handle_t handle;
++    int          keep_private;
++    char __pad_20[4];
+ };
+ struct get_timer_info_reply
+ {
+@@ -6442,6 +6444,21 @@ struct d3dkmt_mutex_release_reply
+ #define EVENT_MARK_ARMED     8
+ #define EVENT_MARKS_TOKEN    0x7eadeef1
+ 
++/* State of a marked timer that its process runs by itself, in a second table behind the marks.
++ * From the lowest bit: these flags, the number of waiting threads, the due time in ticks of
++ * the monotonic clock, and the low bits of the mark's tag. */
++#define LAZY_TIMER_SERVER    1
++#define LAZY_TIMER_ARMED     2
++#define LAZY_TIMER_MANUAL    4
++#define LAZY_TIMER_WAITER    8
++#define LAZY_TIMER_WAITERS   (7 * LAZY_TIMER_WAITER)
++#define LAZY_TIMER_DUE_SHIFT 6
++#define LAZY_TIMER_DUE_BITS  46
++#define LAZY_TIMER_DUE_MASK  ((((unsigned __int64)1 << LAZY_TIMER_DUE_BITS) - 1) << LAZY_TIMER_DUE_SHIFT)
++#define LAZY_TIMER_TAG_SHIFT (LAZY_TIMER_DUE_SHIFT + LAZY_TIMER_DUE_BITS)
++
++#define LAZY_TIMER_INDEX(mark) (((mark) % 8) * (EVENT_MARK_SLOTS / 8) + (mark) / 8)
++
+ enum fsync_type
+ {
+     FSYNC_SEMAPHORE = 1,
+@@ -7571,6 +7588,6 @@ union generic_reply
+     struct release_kept_inproc_sync_reply release_kept_inproc_sync_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 942
++#define SERVER_PROTOCOL_VERSION 943
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/event.c b/server/event.c
+--- a/server/event.c
++++ b/server/event.c
+@@ -398,7 +398,7 @@ DECL_HANDLER(create_event)
+         {
+             reply->inproc_access = get_handle_access( current->process, reply->handle );
+             if (!name.len && !root && !sd && !(objattr->attributes & OBJ_INHERIT))
+-                reply->inproc_mark = event->obj.private_slot = alloc_event_mark( req->manual_reset, &reply->inproc_tag );
++                reply->inproc_mark = event->obj.private_slot = alloc_event_mark( req->manual_reset, &reply->inproc_tag, 0 );
+         }
+         release_object( event );
+     }
+diff --git a/server/handle.c b/server/handle.c
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -496,7 +496,7 @@ static struct object *find_handle_obj( struct process *process, obj_handle_t han
+             return NULL;
+         }
+         obj = entry->ptr;
+-        if (share && obj->private_slot) share_event_mark( obj->private_slot, 0 );
++        if (share && obj->private_slot) share_private_object( obj );
+         if (ops && (obj->ops != ops))
+         {
+             set_error( STATUS_OBJECT_TYPE_MISMATCH );  /* not the right type */
+@@ -592,7 +592,7 @@ static int set_handle_flags( struct process *process, obj_handle_t handle,
+         set_error( STATUS_INVALID_HANDLE );
+         return -1;
+     }
+-    if (mask && entry->ptr->private_slot) share_event_mark( entry->ptr->private_slot, 0 );
++    if (mask && entry->ptr->private_slot) share_private_object( entry->ptr );
+     old_access = entry->access;
+     mask  = (mask << RESERVED_SHIFT) & RESERVED_ALL;
+     flags = (flags << RESERVED_SHIFT) & mask;
+diff --git a/server/object.c b/server/object.c
+--- a/server/object.c
++++ b/server/object.c
+@@ -548,6 +548,7 @@ struct object *grab_object( void *ptr )
+ /* release an object (i.e. decrement its refcount) */
+ static int event_marks_fd = -2;
+ static uint64_t *event_marks;
++static uint64_t *lazy_timers;
+ static unsigned int *free_event_marks;
+ static unsigned int free_event_mark_count, free_event_mark_size;
+ static unsigned int next_event_mark = 1, next_event_tag;
+@@ -558,8 +559,8 @@ int get_event_marks_fd(void)
+     event_marks_fd = -1;
+ #ifdef HAVE_MEMFD_CREATE
+     if ((event_marks_fd = memfd_create( "wine-event-marks", MFD_CLOEXEC )) == -1) return -1;
+-    if (ftruncate( event_marks_fd, EVENT_MARK_SLOTS * sizeof(*event_marks) ) != -1)
+-        event_marks = mmap( NULL, EVENT_MARK_SLOTS * sizeof(*event_marks), PROT_READ | PROT_WRITE,
++    if (ftruncate( event_marks_fd, 2 * EVENT_MARK_SLOTS * sizeof(*event_marks) ) != -1)
++        event_marks = mmap( NULL, 2 * EVENT_MARK_SLOTS * sizeof(*event_marks), PROT_READ | PROT_WRITE,
+                             MAP_SHARED, event_marks_fd, 0 );
+     if (!event_marks || event_marks == MAP_FAILED)
+     {
+@@ -567,20 +568,39 @@ int get_event_marks_fd(void)
+         event_marks = NULL;
+         event_marks_fd = -1;
+     }
++    else lazy_timers = event_marks + EVENT_MARK_SLOTS;
+ #endif
+     return event_marks_fd;
+ }
+ 
+-unsigned int alloc_event_mark( int manual, unsigned int *tag )
++/* a thread can still wait for a lazy timer whose last handle was closed */
++static int is_lazy_timer_waited( unsigned int idx )
+ {
+-    unsigned int idx;
++    uint64_t word = __atomic_load_n( &lazy_timers[LAZY_TIMER_INDEX( idx )], __ATOMIC_SEQ_CST );
++
++    return (word & LAZY_TIMER_WAITERS) && !(word & LAZY_TIMER_SERVER);
++}
++
++unsigned int alloc_event_mark( int manual, unsigned int *tag, int timer )
++{
++    unsigned int idx, i;
+ 
+     if (get_event_marks_fd() < 0) return 0;
+-    if (free_event_mark_count) idx = free_event_marks[--free_event_mark_count];
++    for (i = free_event_mark_count; i; i--)
++        if (!timer || !is_lazy_timer_waited( free_event_marks[i - 1] )) break;
++    if (i)
++    {
++        idx = free_event_marks[i - 1];
++        free_event_marks[i - 1] = free_event_marks[--free_event_mark_count];
++    }
+     else if (next_event_mark < EVENT_MARK_SLOTS) idx = next_event_mark++;
+     else return 0;
+     if (!++next_event_tag) next_event_tag = 1;
+     *tag = next_event_tag;
++    if (timer)
++        __atomic_store_n( &lazy_timers[LAZY_TIMER_INDEX( idx )],
++                          ((uint64_t)next_event_tag << LAZY_TIMER_TAG_SHIFT) | (manual ? LAZY_TIMER_MANUAL : 0),
++                          __ATOMIC_SEQ_CST );
+     __atomic_store_n( &event_marks[idx], ((uint64_t)next_event_tag << 32) | EVENT_MARK_PRIVATE |
+                       (manual ? EVENT_MARK_MANUAL : 0), __ATOMIC_SEQ_CST );
+     return idx;
+@@ -598,6 +618,27 @@ void arm_event_mark( unsigned int idx, int armed )
+     else __atomic_and_fetch( &event_marks[idx], ~(uint64_t)EVENT_MARK_ARMED, __ATOMIC_SEQ_CST );
+ }
+ 
++/* have the server run a lazy timer; returns whether it was armed */
++int take_lazy_timer( unsigned int idx, abstime_t *when )
++{
++    uint64_t word = __atomic_fetch_or( &lazy_timers[LAZY_TIMER_INDEX( idx )], LAZY_TIMER_SERVER, __ATOMIC_SEQ_CST );
++    timeout_t now = monotonic_counter();
++    int unused = 64 - LAZY_TIMER_DUE_BITS;
++    int64_t left;
++
++    if ((word & LAZY_TIMER_SERVER) || !(word & LAZY_TIMER_ARMED)) return 0;
++    left = (int64_t)(((word >> LAZY_TIMER_DUE_SHIFT) - now) << unused) >> unused;
++    *when = -(now + left);
++    return 1;
++}
++
++/* the object gets known to something else than the handle that created it */
++void share_private_object( struct object *obj )
++{
++    share_event_mark( obj->private_slot, 0 );
++    adopt_lazy_timer( obj );
++}
++
+ static void free_event_mark( unsigned int idx )
+ {
+     __atomic_store_n( &event_marks[idx], EVENT_MARK_CLOSED, __ATOMIC_SEQ_CST );
+diff --git a/server/object.h b/server/object.h
+--- a/server/object.h
++++ b/server/object.h
+@@ -250,9 +250,12 @@ extern void abandon_d3dkmt_mutexes( struct thread *thread );
+ 
+ struct inproc_sync;
+ extern int get_event_marks_fd(void);
+-extern unsigned int alloc_event_mark( int manual, unsigned int *tag );
++extern unsigned int alloc_event_mark( int manual, unsigned int *tag, int timer );
+ extern void share_event_mark( unsigned int idx, int closed );
+ extern void arm_event_mark( unsigned int idx, int armed );
++extern void share_private_object( struct object *obj );
++extern int take_lazy_timer( unsigned int idx, abstime_t *when );
++extern void adopt_lazy_timer( struct object *obj );
+ extern int get_inproc_device_fd(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
+ extern int send_inproc_sync_fd( struct object *obj, obj_handle_t handle, unsigned int *shm_idx );
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2368,6 +2368,7 @@ enum prefix_type
+ /* Get information on a waitable timer */
+ @REQ(get_timer_info)
+     obj_handle_t handle;        /* handle to the timer */
++    int          keep_private;  /* only have the server run the timer from now on */
+ @REPLY
+     timeout_t    when;          /* absolute time when the timer next expires */
+     int          signaled;      /* is the timer signaled? */
+@@ -4510,6 +4511,21 @@ enum inproc_sync_type
+ #define EVENT_MARK_ARMED     8
+ #define EVENT_MARKS_TOKEN    0x7eadeef1
+ 
++/* State of a marked timer that its process runs by itself, in a second table behind the marks.
++ * From the lowest bit: these flags, the number of waiting threads, the due time in ticks of
++ * the monotonic clock, and the low bits of the mark's tag. */
++#define LAZY_TIMER_SERVER    1  /* the server runs the timer */
++#define LAZY_TIMER_ARMED     2
++#define LAZY_TIMER_MANUAL    4
++#define LAZY_TIMER_WAITER    8
++#define LAZY_TIMER_WAITERS   (7 * LAZY_TIMER_WAITER)
++#define LAZY_TIMER_DUE_SHIFT 6
++#define LAZY_TIMER_DUE_BITS  46
++#define LAZY_TIMER_DUE_MASK  ((((unsigned __int64)1 << LAZY_TIMER_DUE_BITS) - 1) << LAZY_TIMER_DUE_SHIFT)
++#define LAZY_TIMER_TAG_SHIFT (LAZY_TIMER_DUE_SHIFT + LAZY_TIMER_DUE_BITS)
++/* neighbouring marks are often used by threads on different cores: keep them on different cache lines */
++#define LAZY_TIMER_INDEX(mark) (((mark) % 8) * (EVENT_MARK_SLOTS / 8) + (mark) / 8)
++
+ enum fsync_type
+ {
+     FSYNC_SEMAPHORE = 1,
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -1336,7 +1336,8 @@ C_ASSERT( sizeof(struct cancel_timer_request) == 16 );
+ C_ASSERT( offsetof(struct cancel_timer_reply, signaled) == 8 );
+ C_ASSERT( sizeof(struct cancel_timer_reply) == 16 );
+ C_ASSERT( offsetof(struct get_timer_info_request, handle) == 12 );
+-C_ASSERT( sizeof(struct get_timer_info_request) == 16 );
++C_ASSERT( offsetof(struct get_timer_info_request, keep_private) == 16 );
++C_ASSERT( sizeof(struct get_timer_info_request) == 24 );
+ C_ASSERT( offsetof(struct get_timer_info_reply, when) == 8 );
+ C_ASSERT( offsetof(struct get_timer_info_reply, signaled) == 16 );
+ C_ASSERT( sizeof(struct get_timer_info_reply) == 24 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -1312,6 +1312,7 @@ static void dump_cancel_timer_reply( const struct cancel_timer_reply *req )
+ static void dump_get_timer_info_request( const struct get_timer_info_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", keep_private=%d", req->keep_private );
+ }
+ 
+ static void dump_get_timer_info_reply( const struct get_timer_info_reply *req )
+diff --git a/server/timer.c b/server/timer.c
+--- a/server/timer.c
++++ b/server/timer.c
+@@ -170,6 +170,23 @@ static int is_timer_signaled( struct timer *timer )
+     return timer->signaled;
+ }
+ 
++/* take over a timer that its process has been running by itself */
++void adopt_lazy_timer( struct object *obj )
++{
++    struct timer *timer = (struct timer *)obj;
++
++    if (obj->ops != &timer_ops || !obj->private_slot) return;
++    if (!take_lazy_timer( obj->private_slot, &timer->when )) return;
++    timer->period = 0;
++    if (-timer->when <= monotonic_time)
++    {
++        timer->signaled = 1;
++        signal_sync( timer->sync );
++    }
++    else if ((timer->timeout = add_timeout_user( abstime_to_timeout( timer->when ), timer_callback, timer )))
++        arm_event_mark( obj->private_slot, 1 );
++}
++
+ /* cancel a running timer */
+ static int cancel_timer( struct timer *timer )
+ {
+@@ -265,7 +282,7 @@ DECL_HANDLER(create_timer)
+         {
+             reply->inproc_access = get_handle_access( current->process, reply->handle );
+             if (!name.len && !root && !sd && !(objattr->attributes & OBJ_INHERIT))
+-                reply->inproc_mark = timer->obj.private_slot = alloc_event_mark( req->manual, &reply->inproc_tag );
++                reply->inproc_mark = timer->obj.private_slot = alloc_event_mark( req->manual, &reply->inproc_tag, 1 );
+         }
+         release_object( timer );
+     }
+@@ -290,6 +307,7 @@ DECL_HANDLER(set_timer)
+     if ((timer = (struct timer *)peek_handle_obj( current->process, req->handle,
+                                                   TIMER_MODIFY_STATE, &timer_ops )))
+     {
++        adopt_lazy_timer( &timer->obj );
+         reply->signaled = set_timer( timer, req->expire, req->period, req->callback, req->arg );
+         release_object( timer );
+     }
+@@ -303,6 +321,7 @@ DECL_HANDLER(cancel_timer)
+     if ((timer = (struct timer *)peek_handle_obj( current->process, req->handle,
+                                                   TIMER_MODIFY_STATE, &timer_ops )))
+     {
++        adopt_lazy_timer( &timer->obj );
+         reply->signaled = cancel_timer( timer );
+         release_object( timer );
+     }
+@@ -313,6 +332,16 @@ DECL_HANDLER(get_timer_info)
+ {
+     struct timer *timer;
+ 
++    if (req->keep_private)
++    {
++        if ((timer = (struct timer *)peek_handle_obj( current->process, req->handle, 0, &timer_ops )))
++        {
++            adopt_lazy_timer( &timer->obj );
++            release_object( timer );
++        }
++        return;
++    }
++
+     if ((timer = (struct timer *)get_handle_obj( current->process, req->handle,
+                                                  TIMER_QUERY_STATE, &timer_ops )))
+     {
