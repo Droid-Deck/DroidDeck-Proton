@@ -16,6 +16,7 @@ import resource
 import stat
 import subprocess
 import sys
+import threading
 import shlex
 import uuid
 import json
@@ -3256,7 +3257,8 @@ class Session:
                 argv = [g_proton.wine_bin, "c:\\windows\\system32\\steam.exe"]
 
         command = adverb + argv + sys.argv[2:] + self.cmdlineappend
-        if not remote_debug_proc:
+        # A fix that still works in the background (see protonfixes) needs this process.
+        if not remote_debug_proc and threading.active_count() == 1:
             self.become(command)
 
         rc = self.run_proc(command)
