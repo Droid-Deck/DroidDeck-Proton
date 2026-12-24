@@ -1,0 +1,40 @@
+Subject: [PATCH] ntdll: Keep a DLL that is linked below 4 GB there in 64-bit processes.
+
+The Windows kernel makes a best-effort attempt to load a 64-bit image with
+a preferred base below 4 GB below 4 GB, because such an image may truncate
+pointers. The preferred base decides this, not the high entropy flag of
+the image: https://msrc-blog.microsoft.com/2013/12/11/software-defense-mitigating-common-exploitation-techniques/
+
+map_image_view() means to do the same when the first choice of address is
+taken, but the upper limit it uses, user_space_wow_limit, is only set in
+WoW64 processes. It is zero in a 64-bit process, so the range is empty and
+the DLL goes to any address, usually far above 4 GB.
+
+Use 4 GB as the limit in a 64-bit process, searched from the bottom so
+that the DLL stays below 2 GB while there is room. If nothing below 4 GB
+is free the DLL still goes to any address, as before.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3620,6 +3620,7 @@
+     ULONG_PTR start, end;
+     BOOL top_down = (image_info->image_charact & IMAGE_FILE_DLL) &&
+                     (image_info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated);
++    BOOL low_win64 = is_win64 && !is_wow64() && image_info->base < limit_4g;
+ 
+     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
+     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
+@@ -3652,11 +3653,11 @@
+     else
+     {
+         start = limit_low;
+-        end = min( limit_high, get_wow_user_space_limit() );
++        end = min( limit_high, low_win64 ? limit_4g - 1 : get_wow_user_space_limit() );
+     }
+     if (start < end && (start != limit_low || end != limit_high))
+     {
+-        status = map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0, vprot, start, end, 0 );
++        status = map_view( view_ret, NULL, size, top_down && !low_win64 ? MEM_TOP_DOWN : 0, vprot, start, end, 0 );
+         if (!status) return status;
+     }
+ 
