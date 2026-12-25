@@ -336,6 +336,8 @@ jobs:
           has dlls/ntdll/unix/thread.c "if (handle == GetCurrentThread() && get_own_thread_info( &info ))"
           has server/thread.c "update_thread_shm( thread );" 5
           has server/process.c "update_thread_shm( first );"
+          has dlls/ntdll/unix/registry.c "if (fflush( f ) || (fsync( fileno( f ) ) && errno != EINVAL)) ret = errno_to_status( errno );"
+          has server/registry.c "ret = !fflush( f ) && (!fsync( fileno( f ) ) || errno == EINVAL);"
           exit $fail
 
   verify:
