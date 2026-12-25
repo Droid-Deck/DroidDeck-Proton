@@ -333,6 +333,9 @@ jobs:
           has dlls/ntdll/unix/virtual.c "if (!(alloc_type & MEM_RESERVE) || (alloc_type & MEM_REPLACE_PLACEHOLDER))"
           has dlls/ntdll/unix/virtual.c "void *base = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;"
           has dlls/mfplat/mediatype.c "size = &format_size;" 2
+          has dlls/ntdll/unix/thread.c "if (handle == GetCurrentThread() && get_own_thread_info( &info ))"
+          has server/thread.c "update_thread_shm( thread );" 5
+          has server/process.c "update_thread_shm( first );"
           exit $fail
 
   verify:

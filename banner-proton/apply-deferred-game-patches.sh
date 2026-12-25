@@ -62,3 +62,6 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-server-run-private-timers-in-th
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
+# Last: this patch leaves the generated protocol files to make_requests, which also raises the protocol version.
+apply "$root/patches/wine-hotfixes/pending/ntdll-server-answer-own-thread-queries-without-a-request.patch"
+tools/make_requests
