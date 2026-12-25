@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Fri, 25 Dec 2026 17:30:00 -0500
+Subject: [PATCH] server, ntdll: Flush registry files before renaming them.
+
+The registry is written to a temporary file that is then renamed over the old
+one. Without a flush in between, the rename can reach the storage before the
+contents do. If the device loses power or restarts in that window, the file
+comes back empty or filled with zeros. It then fails the header check on every
+later start, is never written again, and the prefix stays unusable.
+
+Flush the temporary file first, both when the server exits and when a program
+flushes a key. A file system that does not support flushing keeps the old
+behaviour.
+---
+ dlls/ntdll/unix/registry.c | 4 +++-
+ server/registry.c          | 3 ++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -1002,7 +1002,9 @@
+ 
+     *data = save_all_subkeys( *data, f );
+ 
+-    ret = fclose( f ) ? errno_to_status( errno ) : STATUS_SUCCESS;
++    ret = STATUS_SUCCESS;
++    if (fflush( f ) || (fsync( fileno( f ) ) && errno != EINVAL)) ret = errno_to_status( errno );
++    if (fclose( f ) && !ret) ret = errno_to_status( errno );
+     if (tmp)
+     {
+         if (!ret && rename( tmp, path )) ret = errno_to_status( errno );
+diff --git a/server/registry.c b/server/registry.c
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -2209,7 +2209,8 @@
+     }
+ 
+     save_all_subkeys( key, f );
+-    ret = !fclose(f);
++    ret = !fflush( f ) && (!fsync( fileno( f ) ) || errno == EINVAL);
++    if (fclose( f )) ret = 0;
+ 
+     if (tmp[0])
+     {
+-- 
+2.51.0
