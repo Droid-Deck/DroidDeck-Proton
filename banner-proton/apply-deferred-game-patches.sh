@@ -29,6 +29,9 @@ apply "$root/patches/wine-hotfixes/pending/mmdevapi-skip-death-stranding-code-ho
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-get-context-null.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-futex-entry-pool.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-fill-hybrid-pointers-in-image-copies.patch"
+# Test build A: build the initial, APC and exception contexts without XSTATE, as 11-12.8 did.
+sed -i 's/context_arm_to_x64( &ctx->c, arm_ctx, CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE );/context_arm_to_x64( \&ctx->c, arm_ctx, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ) );/' dlls/ntdll/signal_arm64ec.c
+grep -qF 'context_arm_to_x64( &ctx->c, arm_ctx, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ) );' dlls/ntdll/signal_arm64ec.c
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   cd "$root/FEX"
   for p in "$root"/patches/fex/*.patch; do
