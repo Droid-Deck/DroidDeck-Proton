@@ -493,7 +493,7 @@ Armada's numbers.
   it off), no writes above rsp in system calls (Beyond Good & Evil 20th Anniversary), x64 debug registers passed to
   FEX (Mafia III: Definitive Edition, XCOM: Enemy Unknown); the real Windows version for 64-bit redistributables on
   ARM64 (Halo MCC, Age of Empires DE), the audio period from the device (Ori and the Will of the Wisps), mfreadwrite
-  block alignment.
+  block alignment, rebased onto GE's video rework.
 - `FEX/`: 15 FEX patches, rebased onto FEX-2612.1 and `patches/fex`: divide error on a zero divisor (Enigma
   Protector, Breath of Fire IV), Wine's processor count kept (Divinity: Original Sin EE), code pages write-protected
   before decoding and jumps to the same block left (Java games, Slay the Spire), per-thread execute and data

@@ -14,6 +14,8 @@ is mapped for one, make each named native export jump to the EC export
 of the same name. Entry points outside native code, without room for
 the jump or in a shared section are skipped. The patched pages cost
 about 4 MB per x64 process. PROTON_NO_EXPORT_REDIRECT=1 turns it off.
+Ported onto DroidDeck-Proton: the function after the aarch64 block is IMAGE_CACHE_MIN_SIZE.
+
 ---
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
@@ -171,7 +173,7 @@ about 4 MB per x64 process. PROTON_NO_EXPORT_REDIRECT=1 turns it off.
 +
  #endif  /* __aarch64__ */
  
- /***********************************************************************
+ #define IMAGE_CACHE_MIN_SIZE (8 << 20)
 @@ -3492,18 +3640,25 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
  #ifdef __aarch64__
      if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))

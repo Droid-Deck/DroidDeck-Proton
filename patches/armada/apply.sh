@@ -10,7 +10,7 @@ apply_dir() {
   local sub=$1 tree=$2 p
   for p in "$dir/$sub"/*.patch; do
     echo "Armada patch: $sub/$(basename "$p")"
-    patch -d "$tree" -Np1 --forward --no-backup-if-mismatch < "$p"
+    patch -d "$tree" -Np1 --fuzz=0 --forward --no-backup-if-mismatch < "$p"
   done
 }
 

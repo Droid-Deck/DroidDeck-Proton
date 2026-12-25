@@ -4,26 +4,26 @@ Date: Wed, 8 Jul 2026 19:16:59 +0200
 Subject: [PATCH] mfreadwrite: Derive decoded audio block alignment and byte
  rate from the output format.
 
----
- dlls/mfreadwrite/reader.c | 17 +++++++++++++++++
- 1 file changed, 17 insertions(+)
+Ported onto DroidDeck-Proton: GE's video rework already declares subtype and skips
+copying compressed audio attributes when the subtype changes. The recompute stays in
+update_media_type_from_upstream.
 
+---
 diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
-index 34215c30e24..af24f2447c0 100644
+index 5c3f99bf3bc..6db3a7818ee 100644
 --- a/dlls/mfreadwrite/reader.c
 +++ b/dlls/mfreadwrite/reader.c
-@@ -690,6 +690,8 @@ static void media_type_try_copy_attr(IMFMediaType *dst, IMFMediaType *src, const
- /* also present in mf/topology_loader.c pipeline */
- static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMediaType *upstream_type, BOOL advanced)
+@@ -1011,6 +1011,7 @@ static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMedi
  {
+     GUID major_type, subtype, upstream_subtype;
+     BOOL same_audio_subtype = TRUE;
 +    UINT32 bits_per_sample, channels, samples_per_second;
-+    GUID subtype;
      HRESULT hr = S_OK;
  
      /* propagate common video attributes */
-@@ -722,6 +724,21 @@ static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMedi
-     media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_SAMPLES_PER_BLOCK, &hr);
-     media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &hr);
+@@ -1055,6 +1056,21 @@ static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMedi
+         media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &hr);
+     }
  
 +    /* block alignment and byte rate may be inherited from the compressed upstream type;
 +     * for pcm / float recompute them from the decoded format instead */
