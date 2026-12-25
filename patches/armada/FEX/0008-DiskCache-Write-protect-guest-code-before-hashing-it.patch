@@ -4,6 +4,7 @@ A cached block is accepted by hashing the live guest code. A write
 between the hash and the block's registration went unnoticed and left
 the block in use. Protect writable ranges first, as the decoder does.
 
+Ported onto FEX-2612.1: uses its existing LookupCache::HasBlockExecutableRange, as 0007 does.
 ---
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
 index 2f1e465..c61a8cc 100644
@@ -28,7 +29,7 @@ index 2f1e465..c61a8cc 100644
 +              const uint64_t Begin = std::max(NextPage, (GuestRIP + Entry.GuestExtents[i]) & FEXCore::Utils::FEX_PAGE_MASK);
 +              const uint64_t End = FEXCore::AlignUp(GuestRIP + Entry.GuestExtents[i] + Entry.GuestExtents[i + 1], FEXCore::Utils::FEX_PAGE_SIZE);
 +              for (uint64_t Page = Begin; Page < End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
-+                if (!Thread->LookupCache->HasCodeInPage(Page)) {
++                if (!Thread->LookupCache->HasBlockExecutableRange(Page)) {
 +                  CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
 +                }
 +              }
