@@ -1,0 +1,44 @@
+From: virtudude <virtudude@protonmail.com>
+Date: Sat, 12 Dec 2026 13:23:34 -0500
+Subject: [PATCH] OpcodeDispatcher: Fix segment handling in MOVS and LODS
+
+MOVS wrote linear addresses back to the index registers. Repeating it
+one iteration at a time added the segment base again on each iteration.
+
+Advance RSI and RDI from their original offsets. Honor the source
+segment override in both forms of LODS so that single iterations read
+the same bytes as REP LODS.
+
+Ported onto DroidDeck-Proton's FEX series: the MOVS half is already there (patches/fex/0042), so only LODS changes.
+---
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index cedf866..c0adbf7 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -3640,7 +3640,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
+ 
+   if (!Repeat) {
+     Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
+-    Ref Dest_RSI = AppendSegmentOffset(Src_RSI, 0, X86Tables::DecodeFlags::FLAG_DS_PREFIX, true);
++    Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+ 
+     auto Src = _LoadMemGPRAutoTSO(Size, Dest_RSI, Size);
+ 
+@@ -3658,7 +3658,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
+     // Calculate flags early. because end of block
+     CalculateDeferredFlags();
+ 
+-    ForeachDirection([this, Size, AddrSize](int32_t PtrDir) {
++    ForeachDirection([this, Op, Size, AddrSize](int32_t PtrDir) {
+       // XXX: Theoretically LODS could be optimized to
+       // RSI += {-}(RCX * Size)
+       // RAX = [RSI - Size]
+@@ -3687,7 +3687,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
+       // Working loop
+       {
+         Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
+-        Ref Dest_RSI = AppendSegmentOffset(Src_RSI, 0, X86Tables::DecodeFlags::FLAG_DS_PREFIX, true);
++        Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+ 
+         auto Src = _LoadMemGPRAutoTSO(Size, Dest_RSI, Size);
+ 

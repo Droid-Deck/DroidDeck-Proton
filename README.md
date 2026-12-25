@@ -478,6 +478,46 @@ Upstream Wine `c5a96a0b6c` (Brendan Shanks, CodeWeavers; in Wine 11.4), cherry-p
 </details>
 
 <details>
+<summary><b>Armada Proton fixes</b></summary>
+
+Fixes from [Armada Proton](https://github.com/armada-os/armada-proton) `v11.0-20261203-7` (source:
+`armada-os/armada` `packages/armada-proton` at `86a2db0d`) that DroidDeck-Proton did not carry, in `patches/armada/`,
+applied by `patches/armada/apply.sh` at the end of `banner-proton/apply-deferred-game-patches.sh`. File names keep
+Armada's numbers.
+
+- `wine/`: 14 Wine patches. ARM64EC: the exception record passed to the exception hook (Diablo II: Resurrected),
+  guard pages skipped when copying hybrid pointers, hotpatchable `GetDeviceState` (REFramework) and winevulkan loader
+  functions, room above an ARM64EC thread's first stack pointer and Valve's higher 64-bit stack reverted (Immortals
+  Fenyx Rising), x64 jumps to EC code followed by the call checker (Cyberpunk 2077 with OptiScaler), native exports
+  of hybrid modules redirected in x64 processes (Star Wars Jedi: Fallen Order; `PROTON_NO_EXPORT_REDIRECT=1` turns
+  it off), no writes above rsp in system calls (Beyond Good & Evil 20th Anniversary), x64 debug registers passed to
+  FEX (Mafia III: Definitive Edition, XCOM: Enemy Unknown); the real Windows version for 64-bit redistributables on
+  ARM64 (Halo MCC, Age of Empires DE), the audio period from the device (Ori and the Will of the Wisps), mfreadwrite
+  block alignment.
+- `FEX/`: 15 FEX patches, rebased onto FEX-2612.1 and `patches/fex`: divide error on a zero divisor (Enigma
+  Protector, Breath of Fire IV), Wine's processor count kept (Divinity: Original Sin EE), code pages write-protected
+  before decoding and jumps to the same block left (Java games, Slay the Spire), per-thread execute and data
+  breakpoints (Mafia III: Definitive Edition, XCOM), segment overrides for LODS. `apply.sh` commits them, so FEX's
+  code cache key changes and code cached by an older build is dropped.
+- `dxvk/`, `vkd3d-proton/`: shader cache read fixes; up to feature level 12_2 on Turnip with caps as supported
+  (`PROTON_AUTO_FEATURE_LEVEL=0` turns it off) and fair scheduling for UE5 Nanite culling (Adreno 830 GPU hang).
+- `protonfixes/`: Armada's per-game fixes: Mafia: Definitive Edition (`FEX_STRICTINPROCESSSPLITLOCKS=1`, froze at
+  start), full x87 precision for Batman: Arkham City GOTY and the PlayStation PC SDK games (Stellar Blade, God of War
+  Ragnarök, Until Dawn, Spider-Man 2), Ratchet & Clank: Rift Apart (shader model 6_0), Slay the Spire 2, Final
+  Fantasy VII Rebirth (12_2), and the AMD Dual-Core Optimizer installer disabled.
+- `proton`: builtin DLLs that a crash left empty are copied again, and copies are synced before the prefix is marked
+  current (Armada `proton/0010`).
+
+Already in DroidDeck-Proton: Wine 0001, 0003, 0004, 0007 (Code Vein, Hogwarts Legacy, Persona 5 Strikers), 0008,
+0009, 0027; FEX 0002, 0003, 0011–0015, 0023. Not taken: FEX 0001 (Armada's replacement for `patches/fex`'s stale
+NoExec retry); winegstreamer and winedmo patches 0012–0014 and 0016–0019 (GE's video rework has no winegstreamer
+and decodes more formats than 0012 allows); Wine 0023 (WoW: Forever, DroidDeck has its own); DXVK-Sarek, Armada's
+bundled FFmpeg/GStreamer, FEX launcher profiles and the game fix engine (protonfixes does that here). Feature level
+fixes for Hades II, Final Fantasy Tactics and The Witcher 3 are covered by `patches/vkd3d-proton/0004`.
+
+</details>
+
+<details>
 <summary><b>Building</b></summary>
 
 Builds run on GitHub Actions (`ubuntu-24.04-arm`, Valve's `steamrt4` arm64 Proton SDK), like GE's
