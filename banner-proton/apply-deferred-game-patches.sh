@@ -29,6 +29,9 @@ apply "$root/patches/wine-hotfixes/pending/mmdevapi-skip-death-stranding-code-ho
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-get-context-null.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-futex-entry-pool.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-fill-hybrid-pointers-in-image-copies.patch"
+# Test build B: do not report XSAVE, AVX and AVX2 in KUSER_SHARED_DATA on ARM64, as 11-12.8 did.
+sed -i -E '/features\[PF_(XSAVE_ENABLED|AVX_INSTRUCTIONS_AVAILABLE|AVX2_INSTRUCTIONS_AVAILABLE)\] += TRUE;/d' dlls/ntdll/unix/system.c
+[ "$(grep -cE 'features\[PF_(XSAVE_ENABLED|AVX_INSTRUCTIONS_AVAILABLE|AVX2_INSTRUCTIONS_AVAILABLE)\] += TRUE;' dlls/ntdll/unix/system.c)" = 0 ]
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   cd "$root/FEX"
   for p in "$root"/patches/fex/*.patch; do
