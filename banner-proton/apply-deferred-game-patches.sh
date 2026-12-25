@@ -58,6 +58,7 @@ if [ -f "$root/protonfixes/upscalers.py" ]; then
 fi
 apply "$root/patches/wine-hotfixes/pending/ntdll-server-reuse-closed-timers.patch"
 apply "$root/patches/wine-hotfixes/pending/ntdll-trace-native-syscalls-on-the-syscall-channel.patch"
+apply "$root/patches/wine-hotfixes/pending/ntdll-server-run-private-timers-in-their-process.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
