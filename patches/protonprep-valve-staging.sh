@@ -432,6 +432,9 @@ apply_all_in_dir() {
     echo "WINE: -HOTFIX- Do not paint off-desktop minimized frames into retained host windows"
     apply_patch "../patches/wine-hotfixes/pending/server-clip-off-desktop-minimized-window-paint.patch"
 
+    echo "WINE: -HOTFIX- Flush registry files before they replace the old ones"
+    apply_patch "../patches/wine-hotfixes/pending/server-flush-registry-files-before-renaming.patch"
+
     echo "WINE: -HOTFIX- Share selected cursor images across processes"
     apply_patch "../patches/wine-hotfixes/pending/win32u-share-selected-cursors-across-processes.patch"
 
