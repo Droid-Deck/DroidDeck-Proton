@@ -25,7 +25,7 @@ WINE_LAZY_TIMERS=0 has the server run every timer.
 diff --git a/dlls/kernel32/tests/sync.c b/dlls/kernel32/tests/sync.c
 --- a/dlls/kernel32/tests/sync.c
 +++ b/dlls/kernel32/tests/sync.c
-@@ -3579,6 +3579,92 @@ static void test_barrier(void)
+@@ -3579,6 +3579,146 @@ static void test_barrier(void)
      }
  }
  
@@ -55,6 +55,55 @@ diff --git a/dlls/kernel32/tests/sync.c b/dlls/kernel32/tests/sync.c
 +    return 0;
 +}
 +
++struct timer_wait
++{
++    HANDLE timer, started;
++    DWORD ret;
++};
++
++static DWORD WINAPI timer_wait_thread( void *arg )
++{
++    struct timer_wait *wait = arg;
++
++    SetEvent( wait->started );
++    wait->ret = WaitForSingleObject( wait->timer, 200 );
++    return 0;
++}
++
++static void test_timer_due_after_wait_timeout(void)
++{
++    struct timer_wait wait;
++    LARGE_INTEGER due;
++    HANDLE thread;
++    DWORD ret;
++
++    wait.timer = CreateWaitableTimerW( NULL, FALSE, NULL );
++    wait.started = CreateEventW( NULL, FALSE, FALSE, NULL );
++    due.QuadPart = -500 * (LONGLONG)10000;
++    SetWaitableTimer( wait.timer, &due, 0, NULL, NULL, FALSE );
++    thread = CreateThread( NULL, 0, timer_wait_thread, &wait, 0, NULL );
++    ok( !!thread, "CreateThread failed, error %lu\n", GetLastError() );
++    if (thread)
++    {
++        WaitForSingleObject( wait.started, INFINITE );
++        Sleep( 50 );
++        /* the thread gets to run again after its own timeout and after the timer is due */
++        SuspendThread( thread );
++        Sleep( 700 );
++        ResumeThread( thread );
++        WaitForSingleObject( thread, INFINITE );
++        CloseHandle( thread );
++        /* a wait that wineserver holds looks at the timer again when the thread is resumed, as Windows does;
++         * a wait in the process (esync here) has ended with its own time */
++        ok( wait.ret == WAIT_TIMEOUT || (wait.ret == WAIT_OBJECT_0 && !GetEnvironmentVariableA( "WINEESYNC", NULL, 0 )),
++            "got %lu\n", wait.ret );
++        ret = WaitForSingleObject( wait.timer, 0 );
++        ok( ret == (wait.ret == WAIT_TIMEOUT ? WAIT_OBJECT_0 : WAIT_TIMEOUT), "got %lu\n", ret );
++    }
++    CloseHandle( wait.started );
++    CloseHandle( wait.timer );
++}
++
 +static void test_timer_closed_while_set(void)
 +{
 +    LARGE_INTEGER due, freq, start, now;
@@ -77,6 +126,11 @@ diff --git a/dlls/kernel32/tests/sync.c b/dlls/kernel32/tests/sync.c
 +    QueryPerformanceFrequency( &freq );
 +    thread = CreateThread( NULL, 0, timer_race_thread, &race, 0, NULL );
 +    ok( !!thread, "CreateThread failed, error %lu\n", GetLastError() );
++    if (!thread)
++    {
++        for (i = 0; i < ARRAY_SIZE(others); i++) CloseHandle( others[i] );
++        return;
++    }
 +
 +    for (round = 1; round <= TIMER_RACE_ROUNDS; round++)
 +    {
@@ -118,18 +172,19 @@ diff --git a/dlls/kernel32/tests/sync.c b/dlls/kernel32/tests/sync.c
  START_TEST(sync)
  {
      char **argv;
-@@ -3641,6 +3727,7 @@ START_TEST(sync)
+@@ -3641,6 +3781,8 @@ START_TEST(sync)
      test_event();
      test_semaphore();
      test_waitable_timer();
 +    test_timer_closed_while_set();
++    test_timer_due_after_wait_timeout();
      test_iocp_callback();
      test_timer_queue();
      test_WaitForSingleObject();
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -975,14 +975,154 @@ static HANDLE parked_events[2][PARKED_EVENTS];
+@@ -975,14 +975,155 @@ static HANDLE parked_events[2][PARKED_EVENTS];
  static HANDLE parked_timers[2][PARKED_EVENTS];
  static const UINT64 *event_marks;
  
@@ -201,9 +256,10 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +/* ticks until an armed timer is due */
 +static LONGLONG lazy_timer_left( UINT64 word, ULONGLONG now )
 +{
-+    const int unused = 64 - LAZY_TIMER_DUE_BITS;
++    ULONGLONG left = ((word >> LAZY_TIMER_DUE_SHIFT) - now) & (LAZY_TIMER_DUE_MASK >> LAZY_TIMER_DUE_SHIFT);
 +
-+    return (LONGLONG)(((word >> LAZY_TIMER_DUE_SHIFT) - now) << unused) >> unused;
++    if (left > LAZY_TIMER_AHEAD) return (LONGLONG)left - ((LONGLONG)1 << LAZY_TIMER_DUE_BITS);
++    return left;
 +}
 +
 +static BOOL is_lazy_timer_signaled( UINT64 word, ULONGLONG now )
@@ -285,7 +341,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  }
  
  static int event_mark_state( const struct inproc_sync *sync, BOOL *manual )
-@@ -1042,7 +1182,7 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
+@@ -1042,7 +1183,7 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
      unsigned int entry, idx, i;
      struct inproc_sync *cache;
      HANDLE handle;
@@ -294,7 +350,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
      int mark;
  
      for (i = 0; i < PARKED_EVENTS; i++)
-@@ -1058,13 +1198,17 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
+@@ -1058,13 +1199,17 @@ static HANDLE take_parked_sync( HANDLE *parked, BOOL state )
              release_inproc_sync( cache );
              continue;
          }
@@ -314,7 +370,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
          {
              if (state) esync_set_event( cache->fd, cache->shm_idx, NULL );
              else esync_reset_event( cache->fd, cache->shm_idx, NULL );
-@@ -1270,6 +1414,92 @@ int get_inproc_alert_fd(void)
+@@ -1270,6 +1415,108 @@ int get_inproc_alert_fd(void)
      return fd;
  }
  
@@ -332,14 +388,25 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +    return linux_wait_objs( inproc_device_fd, 1, &sync->fd, WaitAny, alert_fd, timeout );
 +}
 +
++/* ticks left of a wait that started with this timeout; end is its deadline if the timeout is relative */
++static LONGLONG wait_time_left( const LARGE_INTEGER *timeout, ULONGLONG end, ULONGLONG now )
++{
++    LARGE_INTEGER system_time;
++
++    if (!timeout) return TIMEOUT_INFINITE;
++    if (timeout->QuadPart <= 0) return end > now ? end - now : 0;
++    NtQuerySystemTime( &system_time );
++    return max( timeout->QuadPart - system_time.QuadPart, 0 );
++}
++
 +static NTSTATUS wait_lazy_timer( HANDLE handle, const struct inproc_sync *sync, BOOLEAN alertable,
 +                                 const LARGE_INTEGER *timeout )
 +{
 +    UINT64 *timer, word, new_word, counted = 0;
 +    BOOL waiting = FALSE, polled = FALSE;
-+    LARGE_INTEGER sleep, system_time;
++    LARGE_INTEGER sleep;
 +    ULONGLONG now, end = 0;
-+    LONGLONG left, due;
++    LONGLONG left, due, due_in;
 +    NTSTATUS ret;
 +
 +    if (timeout && timeout->QuadPart == TIMEOUT_INFINITE) timeout = NULL;
@@ -361,13 +428,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +            return STATUS_SUCCESS;
 +        }
 +
-+        if (!timeout) left = TIMEOUT_INFINITE;
-+        else if (timeout->QuadPart <= 0) left = end > now ? end - now : 0;
-+        else
-+        {
-+            NtQuerySystemTime( &system_time );
-+            left = max( timeout->QuadPart - system_time.QuadPart, 0 );
-+        }
++        left = wait_time_left( timeout, end, now );
 +
 +        if (!timer)
 +        {
@@ -391,12 +452,23 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +            waiting = TRUE;
 +        }
 +
-+        due = word & LAZY_TIMER_ARMED ? lazy_timer_left( word, now ) : TIMEOUT_INFINITE;
-+        due = min( due, left );
++        due_in = word & LAZY_TIMER_ARMED ? lazy_timer_left( word, now ) : TIMEOUT_INFINITE;
++        due = min( due_in, left );
 +        sleep.QuadPart = -min( due, LAZY_TIMER_MAX_SLEEP );
 +        ret = wait_single_sync( sync, alertable, due == TIMEOUT_INFINITE ? NULL : &sleep );
 +        polled = TRUE;
-+        if (ret == STATUS_TIMEOUT) continue;
++        if (ret == STATUS_TIMEOUT)
++        {
++            /* the caller's time ran out before the timer was due: the timer must not end this wait,
++             * even if this thread only gets to run after the due time */
++            if (left < due_in && !wait_time_left( timeout, end, lazy_timer_clock() ))
++            {
++                while (counted && (timer = get_lazy_timer( sync, &word )))
++                    if (update_lazy_timer( timer, word, word - counted )) break;
++                return STATUS_TIMEOUT;
++            }
++            continue;
++        }
 +
 +        while (counted && (timer = get_lazy_timer( sync, &word )))
 +            if (update_lazy_timer( timer, word, word - counted )) break;
@@ -407,7 +479,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
                               BOOLEAN alertable, const LARGE_INTEGER *timeout )
  {
-@@ -1278,6 +1508,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+@@ -1278,6 +1525,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
      unsigned int shm_idxs[ARRAY_SIZE(syncs)];
      unsigned short types[ARRAY_SIZE(syncs)];
      NTSTATUS ret;
@@ -415,7 +487,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  
      if (do_fsync()) return fsync_wait_objects( count, handles, type != WaitAll, alertable, timeout );
  
-@@ -1297,6 +1528,14 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+@@ -1297,6 +1545,14 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
          types[i] = syncs[i]->type;
      }
  
@@ -430,7 +502,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
      if (do_esync())
      {
          alert_fd = alertable ? get_inproc_alert_fd() : -1;
-@@ -1328,6 +1567,7 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
+@@ -1328,6 +1584,7 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
      if ((ret = check_signal_access( signal_sync ))) goto done;
  
      if ((ret = get_inproc_sync( wait, INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack_wait, &wait_sync ))) goto done;
@@ -438,7 +510,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  
      if (do_esync())
      {
-@@ -2666,23 +2906,34 @@ NTSTATUS WINAPI NtOpenTimer( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
+@@ -2666,23 +2923,34 @@ NTSTATUS WINAPI NtOpenTimer( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
  NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC_ROUTINE callback,
                              void *arg, BOOLEAN resume, ULONG period, BOOLEAN *state )
  {
@@ -483,7 +555,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  
      /* set error but can still succeed */
      if (resume && ret == STATUS_SUCCESS) return STATUS_TIMER_RESUME_IGNORED;
-@@ -2695,19 +2946,28 @@ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC
+@@ -2695,19 +2963,28 @@ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC
   */
  NTSTATUS WINAPI NtCancelTimer( HANDLE handle, BOOLEAN *state )
  {
@@ -531,7 +603,7 @@ diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
  };
  struct get_timer_info_reply
  {
-@@ -6442,6 +6444,21 @@ struct d3dkmt_mutex_release_reply
+@@ -6442,6 +6444,24 @@ struct d3dkmt_mutex_release_reply
  #define EVENT_MARK_ARMED     8
  #define EVENT_MARKS_TOKEN    0x7eadeef1
  
@@ -547,13 +619,16 @@ diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
 +#define LAZY_TIMER_DUE_BITS  46
 +#define LAZY_TIMER_DUE_MASK  ((((unsigned __int64)1 << LAZY_TIMER_DUE_BITS) - 1) << LAZY_TIMER_DUE_SHIFT)
 +#define LAZY_TIMER_TAG_SHIFT (LAZY_TIMER_DUE_SHIFT + LAZY_TIMER_DUE_BITS)
++/* A timer is set at most 10 seconds ahead, so a due time further ahead than this is in the past: an expired
++ * timer stays expired for as long as the due time field takes to wrap, not only for half of that. */
++#define LAZY_TIMER_AHEAD     (60 * (unsigned __int64)10000000)
 +
 +#define LAZY_TIMER_INDEX(mark) (((mark) % 8) * (EVENT_MARK_SLOTS / 8) + (mark) / 8)
 +
  enum fsync_type
  {
      FSYNC_SEMAPHORE = 1,
-@@ -7571,6 +7588,6 @@ union generic_reply
+@@ -7571,6 +7591,6 @@ union generic_reply
      struct release_kept_inproc_sync_reply release_kept_inproc_sync_reply;
  };
  
@@ -677,11 +752,11 @@ diff --git a/server/object.c b/server/object.c
 +{
 +    uint64_t word = __atomic_fetch_or( &lazy_timers[LAZY_TIMER_INDEX( idx )], LAZY_TIMER_SERVER, __ATOMIC_SEQ_CST );
 +    timeout_t now = monotonic_counter();
-+    int unused = 64 - LAZY_TIMER_DUE_BITS;
 +    int64_t left;
 +
 +    if ((word & LAZY_TIMER_SERVER) || !(word & LAZY_TIMER_ARMED)) return 0;
-+    left = (int64_t)(((word >> LAZY_TIMER_DUE_SHIFT) - now) << unused) >> unused;
++    left = ((word >> LAZY_TIMER_DUE_SHIFT) - now) & (LAZY_TIMER_DUE_MASK >> LAZY_TIMER_DUE_SHIFT);
++    if (left > LAZY_TIMER_AHEAD) left -= (int64_t)1 << LAZY_TIMER_DUE_BITS;
 +    *when = -(now + left);
 +    return 1;
 +}
@@ -724,7 +799,7 @@ diff --git a/server/protocol.def b/server/protocol.def
  @REPLY
      timeout_t    when;          /* absolute time when the timer next expires */
      int          signaled;      /* is the timer signaled? */
-@@ -4510,6 +4511,21 @@ enum inproc_sync_type
+@@ -4510,6 +4511,24 @@ enum inproc_sync_type
  #define EVENT_MARK_ARMED     8
  #define EVENT_MARKS_TOKEN    0x7eadeef1
  
@@ -740,6 +815,9 @@ diff --git a/server/protocol.def b/server/protocol.def
 +#define LAZY_TIMER_DUE_BITS  46
 +#define LAZY_TIMER_DUE_MASK  ((((unsigned __int64)1 << LAZY_TIMER_DUE_BITS) - 1) << LAZY_TIMER_DUE_SHIFT)
 +#define LAZY_TIMER_TAG_SHIFT (LAZY_TIMER_DUE_SHIFT + LAZY_TIMER_DUE_BITS)
++/* A timer is set at most 10 seconds ahead, so a due time further ahead than this is in the past: an expired
++ * timer stays expired for as long as the due time field takes to wrap, not only for half of that. */
++#define LAZY_TIMER_AHEAD     (60 * (unsigned __int64)10000000)
 +/* neighbouring marks are often used by threads on different cores: keep them on different cache lines */
 +#define LAZY_TIMER_INDEX(mark) (((mark) % 8) * (EVENT_MARK_SLOTS / 8) + (mark) / 8)
 +
