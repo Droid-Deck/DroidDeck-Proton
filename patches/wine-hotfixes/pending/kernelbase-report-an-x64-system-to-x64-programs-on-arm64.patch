@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sat, 26 Dec 2026 10:20:00 -0500
+Subject: [PATCH] kernelbase: Report an x64 system to x64 programs on ARM64.
+
+On an ARM64 host an x64 program sees PROCESSOR_ARCHITECTURE=AMD64 and an x64
+processor from GetNativeSystemInfo, but IsWow64Process2 names ARM64 as the
+native machine. Programs use that answer to avoid what Windows on ARM lacks,
+such as desktop OpenGL drivers, and refuse to start although Wine has them.
+
+Give x64 programs the same answer everywhere. ARM64 and 32-bit programs, and
+ntdll's own functions, keep the real machine. The installer service asks ntdll,
+so ARM64 packages are still accepted.
+---
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -1322,7 +1322,16 @@
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH IsWow64Process2( HANDLE process, USHORT *machine, USHORT *native_machine )
+ {
++#ifdef __arm64ec__
++    USHORT native;
++
++    if (!set_ntstatus( RtlWow64GetProcessMachines( process, machine, &native ))) return FALSE;
++    if (native == IMAGE_FILE_MACHINE_ARM64) native = IMAGE_FILE_MACHINE_AMD64;
++    if (native_machine) *native_machine = native;
++    return TRUE;
++#else
+     return set_ntstatus( RtlWow64GetProcessMachines( process, machine, native_machine ));
++#endif
+ }
+ 
+ 
+diff --git a/dlls/msi/package.c b/dlls/msi/package.c
+--- a/dlls/msi/package.c
++++ b/dlls/msi/package.c
+@@ -1186,7 +1186,7 @@
+ static BOOL validate_package_platform( enum platform platform )
+ {
+     USHORT proc_machine, native_machine;
+-    IsWow64Process2( GetCurrentProcess(), &proc_machine, &native_machine );
++    RtlWow64GetProcessMachines( GetCurrentProcess(), &proc_machine, &native_machine );
+     switch (platform)
+     {
+     case PLATFORM_INTEL:
+-- 
+2.51.0

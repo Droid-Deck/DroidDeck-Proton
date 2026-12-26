@@ -338,6 +338,8 @@ jobs:
           has server/process.c "update_thread_shm( first );"
           has dlls/ntdll/unix/registry.c "if (fflush( f ) || (fsync( fileno( f ) ) && errno != EINVAL)) ret = errno_to_status( errno );"
           has server/registry.c "ret = !fflush( f ) && (!fsync( fileno( f ) ) || errno == EINVAL);"
+          has dlls/kernelbase/process.c "if (native == IMAGE_FILE_MACHINE_ARM64) native = IMAGE_FILE_MACHINE_AMD64;"
+          has dlls/msi/package.c "RtlWow64GetProcessMachines( GetCurrentProcess(), &proc_machine, &native_machine );"
           exit $fail
 
   verify:
