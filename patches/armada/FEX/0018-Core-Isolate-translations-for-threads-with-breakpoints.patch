@@ -245,14 +245,12 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
 index 68ff313..3eacef3 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -755,6 +755,11 @@ void Arm64JITCore::EmitTFCheck() {
+@@ -755,6 +755,9 @@ void Arm64JITCore::EmitTFCheck() {
    and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~(1 << 1));
    strb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
  
-+  if (UsesPrivateCodeBuffers()) {
-+    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Core::CPUState::DR6_RESET | Core::CPUState::DR6_BS);
-+    str(TMP1, STATE_PTR(CpuStateFrame, State.Dr6));
-+  }
++  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Core::CPUState::DR6_RESET | Core::CPUState::DR6_BS);
++  str(TMP1, STATE_PTR(CpuStateFrame, State.Dr6));
 +
    Core::CpuStateFrame::SynchronousFaultDataStruct State = {
      .FaultToTopAndGeneratedException = 1,

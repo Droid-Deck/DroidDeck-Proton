@@ -20,10 +20,17 @@ apply_dir() {
 [ -d "$root/protonfixes/gamefixes-steam" ] && apply_dir protonfixes "$root/protonfixes"
 
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
+  # The cache-key commit must contain the prepared tree and these patches only.
+  # A reused checkout can already have staged or untracked work; do not fold that in.
+  if ! git -C "$root/FEX" diff --cached --quiet -- . ':!External'; then
+    echo "FEX index has staged changes; refusing to commit them with the Armada patches" >&2
+    exit 1
+  fi
   apply_dir FEX "$root/FEX"
   # FEX keys its code caches on its commit (patches/armada/FEX/0009), so patched code must change the commit:
   # code cached by an older build would otherwise keep the bugs these patches fix.
-  git -C "$root/FEX" add -A -- . ':!External'
+  # Tracked edits only: deferred patches and this series. Leave untracked files out of the commit.
+  git -C "$root/FEX" add -u -- . ':!External'
   GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' \
     git -C "$root/FEX" -c user.name=DroidDeck-Proton -c user.email=noreply@droiddeck commit -q -m "DroidDeck-Proton patches"
   echo "FEX: $(git -C "$root/FEX" describe --tags --long --abbrev=7 2>/dev/null || git -C "$root/FEX" rev-parse --short=7 HEAD)"

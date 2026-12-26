@@ -504,8 +504,8 @@ Armada's numbers. What merging this branch into the fork's `main` changes is in
   (`PROTON_AUTO_FEATURE_LEVEL=0` turns it off) and fair scheduling for UE5 Nanite culling (Adreno 830 GPU hang).
 - `protonfixes/`: Armada's per-game fixes: Mafia: Definitive Edition (`FEX_STRICTINPROCESSSPLITLOCKS=1`, froze at
   start), full x87 precision for Batman: Arkham City GOTY and the PlayStation PC SDK games (Stellar Blade, God of War
-  Ragnarök, Until Dawn, Spider-Man 2), Ratchet & Clank: Rift Apart (shader model 6_0), Slay the Spire 2, Final
-  Fantasy VII Rebirth (12_2), and the AMD Dual-Core Optimizer installer disabled.
+  Ragnarök, Until Dawn, Spider-Man 2), Ratchet & Clank: Rift Apart (shader model 6_0), and Slay the Spire 2.
+  The AMD Dual-Core Optimizer installer is disabled in the `proton` script, so Steam install scripts see it too.
 - `proton`: builtin DLLs that a crash left empty are copied again, and copies are synced before the prefix is marked
   current (Armada `proton/0010`).
 
@@ -539,8 +539,10 @@ aarch64 builds.
   "Banner-Proton" names.
 
 Local builds: follow [docs/README.GE-Proton.md](docs/README.GE-Proton.md), using `banner-proton/prep.sh`
-instead of `patches/protonprep-valve-staging.sh` and
+instead of `patches/protonprep-valve-staging.sh`, then run `banner-proton/apply-deferred-game-patches.sh`
+before
 `../configure.sh --target-arch=arm64 --build-name=DroidDeck-Proton-<version> --display-name="DroidDeck-Proton <version>"`.
+That script applies the deferred patches and the Armada series.
 
 </details>
 

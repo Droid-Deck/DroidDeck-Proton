@@ -3,9 +3,9 @@ Subject: [PATCH] Add game fixes from Armada Proton
 Armada Proton's game-fixes/fixes that are keyed to a Steam app ID or safe for
 every game, as protonfixes entries: Mafia: Definitive Edition (split locks),
 Batman: Arkham City GOTY and the PlayStation PC SDK games (full x87
-precision), Ratchet & Clank: Rift Apart (shader model 6_0), Slay the Spire 2,
-Final Fantasy VII Rebirth (feature level 12_2) and the AMD Dual-Core
-Optimizer installer.
+precision), Ratchet & Clank: Rift Apart (shader model 6_0), and Slay the
+Spire 2. The AMD Dual-Core Optimizer override lives in the proton script,
+because Steam install scripts skip protonfixes.
 ---
 diff --git a/gamefixes-steam/1030840.py b/gamefixes-steam/1030840.py
 new file mode 100644
@@ -132,17 +132,6 @@ index 0000000..9d693e2
 +        util.append_argument('vulkan')
 +    util.wineexe_override('tabtip', util.OverrideOrder.DISABLED)
 +    util.set_environment('DOTNET_EnableWriteXorExecute', '0')
-diff --git a/gamefixes-steam/2909400.py b/gamefixes-steam/2909400.py
-index 3c0e8e5..c3c7526 100644
---- a/gamefixes-steam/2909400.py
-+++ b/gamefixes-steam/2909400.py
-@@ -6,3 +6,6 @@ from protonfixes import util
- def main() -> None:
-     """Grants bonus items to players with save data for Final Fantasy VII Remake Intergrade"""
-     util.import_saves_folder(1462040, 'Documents/My Games/FINAL FANTASY VII REMAKE')
-+
-+    # The game asks for D3D12 feature level 12_2, which vkd3d-proton does not report on Adreno.
-+    util.set_environment('VKD3D_FEATURE_LEVEL', '12_2')
 diff --git a/gamefixes-steam/3489700.py b/gamefixes-steam/3489700.py
 index 09e63db..59cb463 100644
 --- a/gamefixes-steam/3489700.py
@@ -158,15 +147,3 @@ index 09e63db..59cb463 100644
      # UE4SS
      if os.path.exists(install_dir + '/SB/Binaries/Win64/ue4ss'):
          util.winedll_override('dwmapi', util.OverrideOrder.NATIVE_BUILTIN)
-diff --git a/gamefixes-steam/default.py b/gamefixes-steam/default.py
-index cabf10a..65c9de0 100755
---- a/gamefixes-steam/default.py
-+++ b/gamefixes-steam/default.py
-@@ -33,3 +33,7 @@ def main() -> None:
-                     util.replace_command(repl_opt, repl_val)
- 
-     use_steam_commands()
-+
-+    # The AMD Dual-Core Optimizer installer that old games run from Steam's install
-+    # script hangs in msiexec, so the script never finishes and the game does not start.
-+    util.wineexe_override('amd_dcoptsetup', util.OverrideOrder.DISABLED)

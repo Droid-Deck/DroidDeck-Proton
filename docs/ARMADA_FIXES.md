@@ -97,15 +97,17 @@ Armada's per-game fixes are protonfixes entries:
 - Ratchet & Clank: Rift Apart reports shader model 6.0.
 - Slay the Spire 2 uses Vulkan, disables `tabtip.exe`, and turns off .NET's
   second mapping of code.
-- Final Fantasy VII Rebirth asks for feature level 12_2.
-- The AMD Dual-Core Optimizer installer is disabled, because it hangs in
-  `msiexec` and the Steam install script never finishes.
+- The AMD Dual-Core Optimizer installer is disabled in the `proton` script,
+  because it hangs in `msiexec` and the Steam install script never finishes.
+  The override is set before that script runs. Steam's `iscriptevaluator.exe`
+  skips protonfixes, so a protonfixes entry would not reach the installer.
 
 Proton script
 -------------
 
 A builtin DLL left empty by a crash is copied again. Those copies are synced
-to disk before the prefix is marked current.
+to disk before the prefix is marked current. If a replacement copy fails, the
+prefix is left unmarked so the next launch tries again.
 
 Code Vein
 ---------
@@ -131,6 +133,10 @@ build:
 
 Build
 -----
+
+A local build runs `banner-proton/prep.sh`, then
+`banner-proton/apply-deferred-game-patches.sh`, then configure. The deferred
+script is what applies `patches/armada`.
 
 The last successful Actions build of the Armada patches was commit `5588a071`,
 before `armada-fixes` took the two upstream commits. A merge into `main`

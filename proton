@@ -1207,6 +1207,9 @@ class CompatData:
                         os.makedirs(dst_dir, exist_ok=True)
                     dll_copy = any(fnmatch.fnmatch(file_, pattern) for pattern in dll_copy_patterns)
                     self.pfx_copy(src_file, dst_file, dll_copy)
+                    # try_copyfile logs EPERM and returns, so a failed repair must not look finished.
+                    if not file_exists(dst_file, follow_symlinks=True) or file_is_empty(dst_file):
+                        raise OSError("Could not replace builtin " + dst_file)
                     tracked_name = rel_dir + file_
                     if tracked_name not in prev_tracked_files:
                         tracked_files.write(tracked_name + "\n")
@@ -3153,6 +3156,11 @@ class Session:
                     "2767030",
                 ]:
                 g_session.dlloverrides["atiadlxx"] = "b"
+
+        # Steam install scripts run iscriptevaluator.exe, and protonfixes skips that process.
+        # Old games start amd_dcoptsetup.exe from those scripts, and it hangs in msiexec.
+        if not ("WINEDLLOVERRIDES" in g_session.env and "amd_dcoptsetup" in g_session.env["WINEDLLOVERRIDES"]):
+            self.dlloverrides["amd_dcoptsetup.exe"] = ""
 
         if not ("PROTON_LIMIT_ADDRESS_SPACE" in g_session.env) and "SteamAppId" in os.environ:
             if os.environ["SteamAppId"] in [

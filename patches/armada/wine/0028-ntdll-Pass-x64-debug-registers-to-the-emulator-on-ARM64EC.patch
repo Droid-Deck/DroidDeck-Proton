@@ -57,7 +57,7 @@ diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
 +    if (wants_debug_registers( handle, context->ContextFlags )) return TRUE;
 +    return pBTCpu64SetDebugRegisters &&
 +           (context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL &&
-+           (context->EFlags & 0x10000) && RtlIsCurrentThread( handle );
++           RtlIsCurrentThread( handle );
 +}
 +
 +static void set_debug_registers( const CONTEXT *context )
