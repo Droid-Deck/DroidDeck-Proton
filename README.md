@@ -483,7 +483,8 @@ Upstream Wine `c5a96a0b6c` (Brendan Shanks, CodeWeavers; in Wine 11.4), cherry-p
 Fixes from [Armada Proton](https://github.com/armada-os/armada-proton) `v11.0-20261203-7` (source:
 `armada-os/armada` `packages/armada-proton` at `86a2db0d`) that DroidDeck-Proton did not carry, in `patches/armada/`,
 applied by `patches/armada/apply.sh` at the end of `banner-proton/apply-deferred-game-patches.sh`. File names keep
-Armada's numbers.
+Armada's numbers. What merging this branch into the fork's `main` changes is in
+[docs/ARMADA_FIXES.md](docs/ARMADA_FIXES.md).
 
 - `wine/`: 14 Wine patches. ARM64EC: the exception record passed to the exception hook (Diablo II: Resurrected),
   guard pages skipped when copying hybrid pointers, hotpatchable `GetDeviceState` (REFramework) and winevulkan loader
