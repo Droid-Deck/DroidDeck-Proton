@@ -1,0 +1,84 @@
+Subject: [PATCH] Frontend: Write-protect code pages before decoding them
+
+Code pages were only write-protected once their block was compiled, so a
+write landing between the decode and the protection went unnoticed and
+the block built from the old bytes stayed in use. With a JIT patching
+code that other threads run, those threads ran half-rewritten code.
+Protect each page before its first byte is read. Pages that already hold
+code are still protected, so skip them, and leave a guard page guarded
+so its first fetch still raises the guest's exception.
+
+
+Ported onto FEX-2612.1: uses its existing LookupCache::HasBlockExecutableRange instead of adding HasCodeInPage, and keeps DroidDeck's ProtectByDEPState, which already preserves PAGE_GUARD.
+---
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 6265b08..6ddf2c9 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -137,6 +137,14 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+   return Size;
+ }
+ 
++void Decoder::TrackCodePage(uint64_t Page) {
++  // Write-protect before the first read, so a write racing the decode faults and invalidates the block.
++  // A page that already holds code stays protected until an invalidation, which waits for this compile.
++  if (BlockInfo.CodePages.insert(Page).second && !Thread->LookupCache->HasBlockExecutableRange(Page)) {
++    CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++  }
++}
++
+ uint8_t Decoder::ReadByte() {
+   if (InstructionSize >= MAX_INST_SIZE) {
+     HitInstructionLengthLimit = true;
+@@ -1656,20 +1664,21 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
+       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
+ 
+-      if (!EntryBlock && OpMinPage == OpMaxPage && PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
+-        // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
+-        // assumption we are most likely trying to explore garbage code.
+-        break;
+-      }
+-
++      // Pages must be tracked before any of their bytes are read, see TrackCodePage.
+       if (OpMinPage != CurrentCodePage) {
+         CurrentCodePage = OpMinPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
++        TrackCodePage(CurrentCodePage);
+       }
+ 
+       if (OpMaxPage != CurrentCodePage) {
+         CurrentCodePage = OpMaxPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
++        TrackCodePage(CurrentCodePage);
++      }
++
++      if (!EntryBlock && OpMinPage == OpMaxPage && PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
++        // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
++        // assumption we are most likely trying to explore garbage code.
++        break;
+       }
+ 
+       LastFieldReadSize = 0;
+@@ -1863,7 +1872,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+ 
+   CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
+ 
+-  BlockInfo.CodePages = {CurrentCodePage};
++  BlockInfo.CodePages.clear();
++  TrackCodePage(CurrentCodePage);
+ 
+   EntryBlock = true;
+   FinalInstruction = false;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 6d279b2..6854895 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -127,6 +127,7 @@ private:
+   // Negative: Number of bytes that failed to decode.
+   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
+ 
++  void TrackCodePage(uint64_t Page);
+   uint8_t ReadByte();
+   std::optional<uint8_t> PeekByte(uint8_t Offset);
+   std::pair<uint64_t, bool> ReadData(uint8_t Size);

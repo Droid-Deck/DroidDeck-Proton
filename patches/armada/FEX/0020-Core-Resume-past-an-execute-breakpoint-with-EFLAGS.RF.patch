@@ -1,0 +1,216 @@
+From: virtudude <virtudude@protonmail.com>
+Date: Sat, 12 Dec 2026 13:23:34 -0500
+Subject: [PATCH] Core: Resume past an execute breakpoint with EFLAGS.RF
+
+An exception handler can resume at the same instruction with the
+breakpoint still enabled. When RF is set, skip the execute check for
+that instruction. Use the single-step path but keep RF separate from TF
+so that RF alone cannot raise a step trap.
+
+Keep that suppression until the resumed instruction retires. A fault
+before retirement still reports RF, and an RF=0 restore clears a resume
+that has not finished.
+
+The ARM64 context cannot carry RF. Save it separately on ARM64EC when
+the caller supplies the control registers.
+
+Ported onto FEX-2612.1's InvalidateCodeBuffersCodeRange and InvalidateThreadCachedCodeRange signatures.
+---
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -225,6 +225,7 @@
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
+   void SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const uint64_t (&Dr)[4], uint64_t Dr6, uint64_t Dr7) override;
++  void ApplyResumeFlag(FEXCore::Core::InternalThreadState* Thread) override;
+   void InvalidateExecutableRangeCaches() override {
+     ExecutableRangeEpoch.fetch_add(1, std::memory_order_acq_rel);
+   }
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -256,6 +256,10 @@
+ 
+   uint8_t TFByte = Frame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+   EFLAGS |= (TFByte & 1) << X86State::RFLAG_TF_RAW_LOC;
++  // A fault before the resumed instruction retires must still show RF, or the handler retries into the breakpoint.
++  if (TFByte & Core::CPUState::TF_RESUME) {
++    EFLAGS |= 1U << X86State::RFLAG_RF_LOC;
++  }
+ 
+   // DF is pretransformed, undo the transform from 1/-1 back to 0/1
+   uint8_t DFByte = Frame->State.flags[X86State::RFLAG_DF_RAW_LOC];
+@@ -339,6 +343,10 @@
+       // DF is encoded as 1/-1
+       Frame->State.flags[i] = (EFLAGS & (1U << i)) ? 0xff : 1;
+       break;
++    case X86State::RFLAG_TF_RAW_LOC:
++      // Exception delivery rewrites TF. Keep the resume bit until the instruction retires.
++      Frame->State.flags[i] = ((EFLAGS & (1U << i)) ? 1 : 0) | (Frame->State.flags[i] & Core::CPUState::TF_RESUME);
++      break;
+     default: Frame->State.flags[i] = (EFLAGS & (1U << i)) ? 1 : 0; break;
+     }
+   }
+@@ -563,6 +571,13 @@
+ 
+   std::copy(std::begin(Dr), std::end(Dr), State.Dr);
+   State.Dr7 = Dr7;
++}
++
++void ContextImpl::ApplyResumeFlag(FEXCore::Core::InternalThreadState* Thread) {
++  auto& State = Thread->CurrentFrame->State;
++  if (std::exchange(State.flags[X86State::RFLAG_RF_LOC], 0) && State.ExecuteBreakpointsAt(State.rip)) {
++    State.flags[X86State::RFLAG_TF_RAW_LOC] |= Core::CPUState::TF_RESUME;
++  }
+ }
+ 
+ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
+@@ -896,7 +911,7 @@
+   auto DebugData = fextl::make_unique<FEXCore::Core::DebugData>();
+ 
+   // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
+-  bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
++  bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] & ~Core::CPUState::TF_RESUME;
+ 
+   auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1129,7 +1129,8 @@
+   HitNonExecutableRange = false;
+   HitInstructionLengthLimit = false;
+   HitBadRelocation = false;
+-  if (Thread->CurrentFrame->State.ExecuteBreakpointsAt(PC)) [[unlikely]] {
++  const auto& State = Thread->CurrentFrame->State;
++  if (State.ExecuteBreakpointsAt(PC) && !(State.flags[X86State::RFLAG_TF_RAW_LOC] & Core::CPUState::TF_RESUME)) [[unlikely]] {
+     DecodeInst = &DecodedBuffer[DecodedSize];
+     memset(DecodeInst, 0, sizeof(DecodedInst));
+     DecodeInst->PC = PC;
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -194,6 +194,7 @@
+   // The calling thread must leave JIT code before switching buffers.
+   FEX_DEFAULT_VISIBILITY virtual void
+   SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const uint64_t (&Dr)[4], uint64_t Dr6, uint64_t Dr7) = 0;
++  FEX_DEFAULT_VISIBILITY virtual void ApplyResumeFlag(FEXCore::Core::InternalThreadState* Thread) = 0;
+ private:
+ };
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -238,6 +238,8 @@
+   uint64_t Dr[NUM_DEBUG_ADDRESSES] {};
+   static constexpr uint64_t DR6_RESET = 0xffff0ff0;
+   static constexpr uint64_t DR6_BS = 1U << 14;
++  // RF suppresses execute traps for one instruction without setting TF.
++  static constexpr uint8_t TF_RESUME = 1U << 2;
+   // Debug register 6 is a status return register.
+   uint64_t Dr6 {};
+   // Debug register 7 is the control register.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -743,6 +743,8 @@
+ 
+   // Note that this needs to be before the below suspend checks, as X86 checks this flag immediately after executing an instruction.
+   ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
++  // TF_RESUME is not the trap flag. A resume-only byte must not raise a single-step trap.
++  and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~Core::CPUState::TF_RESUME);
+ 
+   (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &l_TFUnset);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -47,6 +47,11 @@
+   auto Op = IROp->C<IR::IROp_ExitFunction>();
+ 
+   ResetStack();
++
++  // The resumed instruction has retired once control leaves its block.
++  ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
++  and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~Core::CPUState::TF_RESUME);
++  strb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+ 
+   if (CTX->HostFeatures.IsInstCountCI) [[unlikely]] {
+     // Emit function end marker
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -497,6 +497,11 @@
+     // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+     // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+     ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
++
++    // A single-stepped SYSCALL or CPUID returns here instead of through ExitFunction.
++    ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
++    and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~Core::CPUState::TF_RESUME);
++    strb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+ 
+     // TF may be set: a single-stepped SYSCALL or CPUID. An L1 hit would jump into a block compiled without the
+     // per-instruction single-step trap, and the trap would only be raised at the next dispatcher entry, instructions
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -143,6 +143,8 @@
+   FEX::Windows::ScopedHandle ThreadHandle;
+   bool InLockedRWXRead {};
+   bool InLockedRWXWrite {};
++  // The native ARM64 context cannot carry EFLAGS.RF.
++  bool ResumeFlag {};
+   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {}
+ };
+@@ -819,6 +821,10 @@
+   uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+   Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
+   Exception::LoadStateFromECContext(Thread, *Context);
++  if (std::exchange(GetFrontendThreadData(Thread)->ResumeFlag, false)) {
++    Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_RF_LOC] = 1;
++    CTX->ApplyResumeFlag(Thread);
++  }
+ }
+ 
+ NTSTATUS ProcessInit() {
+@@ -1277,6 +1283,15 @@
+     const uint64_t Dr[] = {Context->Dr0, Context->Dr1, Context->Dr2, Context->Dr3};
+     CTX->SetDebugRegisters(Thread, Dr, Context->Dr6, Context->Dr7);
+   }
++  if ((Context->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
++    const bool Resume = Context->EFlags & (1U << FEXCore::X86State::RFLAG_RF_LOC);
++    GetFrontendThreadData(Thread)->ResumeFlag = Resume;
++    if (!Resume) {
++      // An RF=0 restore cancels a resume that has not retired yet.
++      Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_RF_LOC] = 0;
++      Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC] &= ~FEXCore::Core::CPUState::TF_RESUME;
++    }
++  }
+   return TRUE;
+ }
+ 
+@@ -1293,6 +1308,10 @@
+   Context->Dr3 = State.Dr[3];
+   Context->Dr6 = State.Dr6;
+   Context->Dr7 = State.Dr7;
++  if ((Context->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL &&
++      (State.flags[FEXCore::X86State::RFLAG_RF_LOC] || (State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC] & FEXCore::Core::CPUState::TF_RESUME))) {
++    Context->EFlags |= 1U << FEXCore::X86State::RFLAG_RF_LOC;
++  }
+   return TRUE;
+ }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -320,6 +320,7 @@
+   if (DebugRegisters) {
+     const uint64_t Dr[] = {Context->Dr0, Context->Dr1, Context->Dr2, Context->Dr3};
+     CTX->SetDebugRegisters(Thread, Dr, Context->Dr6, Context->Dr7);
++    CTX->ApplyResumeFlag(Thread);
+     return;
+   }
+ 

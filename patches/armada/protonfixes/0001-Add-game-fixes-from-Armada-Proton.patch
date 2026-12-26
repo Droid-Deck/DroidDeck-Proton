@@ -1,0 +1,149 @@
+Subject: [PATCH] Add game fixes from Armada Proton
+
+Armada Proton's game-fixes/fixes that are keyed to a Steam app ID or safe for
+every game, as protonfixes entries: Mafia: Definitive Edition (split locks),
+Batman: Arkham City GOTY and the PlayStation PC SDK games (full x87
+precision), Ratchet & Clank: Rift Apart (shader model 6_0), and Slay the
+Spire 2. The AMD Dual-Core Optimizer override lives in the proton script,
+because Steam install scripts skip protonfixes.
+---
+diff --git a/gamefixes-steam/1030840.py b/gamefixes-steam/1030840.py
+new file mode 100644
+index 0000000..e3bb08f
+--- /dev/null
++++ b/gamefixes-steam/1030840.py
+@@ -0,0 +1,13 @@
++"""Game fix for Mafia: Definitive Edition"""
++
++from protonfixes import util
++
++
++def main() -> None:
++    """Serialise split atomics under FEX.
++
++    ARM64 has no atomic that crosses a 16-byte boundary, so FEX emulates one as
++    two halves that tear when threads race on it. A critical section counter
++    tore and the game froze on a black screen at start.
++    """
++    util.set_environment('FEX_STRICTINPROCESSSPLITLOCKS', '1')
+diff --git a/gamefixes-steam/1895880.py b/gamefixes-steam/1895880.py
+new file mode 100644
+index 0000000..4c3683b
+--- /dev/null
++++ b/gamefixes-steam/1895880.py
+@@ -0,0 +1,12 @@
++"""Game fix for Ratchet & Clank: Rift Apart"""
++
++from protonfixes import util
++
++
++def main() -> None:
++    """Report shader model 6_0.
++
++    With the default shader model (6.6) the GPU faults on unmapped reads in
++    gameplay and the picture shows speckles and stretched fur.
++    """
++    util.set_environment('VKD3D_SHADER_MODEL', '6_0')
+diff --git a/gamefixes-steam/200260.py b/gamefixes-steam/200260.py
+new file mode 100644
+index 0000000..b7ed3e3
+--- /dev/null
++++ b/gamefixes-steam/200260.py
+@@ -0,0 +1,12 @@
++"""Game fix for Batman: Arkham City GOTY"""
++
++from protonfixes import util
++
++
++def main() -> None:
++    """Use full x87 precision under FEX.
++
++    With FEX's reduced x87 precision the game stops at start with an Unreal
++    Engine 3 "Fatal error!" dialog.
++    """
++    util.set_environment('FEX_X87REDUCEDPRECISION', '0')
+diff --git a/gamefixes-steam/2172010.py b/gamefixes-steam/2172010.py
+new file mode 100644
+index 0000000..38a32a5
+--- /dev/null
++++ b/gamefixes-steam/2172010.py
+@@ -0,0 +1,11 @@
++"""Game fix for Until Dawn"""
++
++from protonfixes import util
++
++
++def main() -> None:
++    """Use full x87 precision under FEX.
++
++    Code in the newer PlayStation PC SDK needs exact x87 results.
++    """
++    util.set_environment('FEX_X87REDUCEDPRECISION', '0')
+diff --git a/gamefixes-steam/2322010.py b/gamefixes-steam/2322010.py
+index c71411f..a8142dc 100644
+--- a/gamefixes-steam/2322010.py
++++ b/gamefixes-steam/2322010.py
+@@ -6,3 +6,6 @@ from protonfixes import util
+ def main() -> None:
+     """Game needs SteamDeck=1 to avoid PlayStation SDK install error."""
+     util.set_environment('SteamDeck', '1')
++
++    # Code in the newer PlayStation PC SDK needs exact x87 results under FEX.
++    util.set_environment('FEX_X87REDUCEDPRECISION', '0')
+diff --git a/gamefixes-steam/2651280.py b/gamefixes-steam/2651280.py
+new file mode 100644
+index 0000000..6bb7d52
+--- /dev/null
++++ b/gamefixes-steam/2651280.py
+@@ -0,0 +1,11 @@
++"""Game fix for Marvel's Spider-Man 2"""
++
++from protonfixes import util
++
++
++def main() -> None:
++    """Use full x87 precision under FEX.
++
++    Code in the newer PlayStation PC SDK needs exact x87 results.
++    """
++    util.set_environment('FEX_X87REDUCEDPRECISION', '0')
+diff --git a/gamefixes-steam/2868840.py b/gamefixes-steam/2868840.py
+new file mode 100644
+index 0000000..9d693e2
+--- /dev/null
++++ b/gamefixes-steam/2868840.py
+@@ -0,0 +1,19 @@
++"""Game fix for Slay the Spire 2"""
++
++import sys
++from protonfixes import util
++
++
++def main() -> None:
++    """Use Vulkan, keep tabtip.exe away and turn off .NET's double mapping of code.
++
++    Its D3D12 renderer asks for a composition swap chain, which Wine does not
++    have. tabtip.exe calls the game's UI Automation provider, and the game
++    crashes answering it. .NET writes its code through a second mapping, and
++    FEX can then run old code, so the game spins on a black screen.
++    """
++    if not any(arg.startswith(('--rendering-driver', '--rendering-method')) or arg in ('--', '++') for arg in sys.argv):
++        util.append_argument('--rendering-driver')
++        util.append_argument('vulkan')
++    util.wineexe_override('tabtip', util.OverrideOrder.DISABLED)
++    util.set_environment('DOTNET_EnableWriteXorExecute', '0')
+diff --git a/gamefixes-steam/3489700.py b/gamefixes-steam/3489700.py
+index 09e63db..59cb463 100644
+--- a/gamefixes-steam/3489700.py
++++ b/gamefixes-steam/3489700.py
+@@ -9,6 +9,10 @@ def main() -> None:
+     """Enable modding and fixes"""
+     install_dir = glob.escape(util.get_game_install_path())
+ 
++    # Code in the newer PlayStation PC SDK needs exact x87 results: with FEX's reduced
++    # x87 precision the game crashes about 30 seconds after start.
++    util.set_environment('FEX_X87REDUCEDPRECISION', '0')
++
+     # UE4SS
+     if os.path.exists(install_dir + '/SB/Binaries/Win64/ue4ss'):
+         util.winedll_override('dwmapi', util.OverrideOrder.NATIVE_BUILTIN)

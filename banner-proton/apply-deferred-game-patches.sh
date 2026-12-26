@@ -66,3 +66,4 @@ fi
 # Last: this patch leaves the generated protocol files to make_requests, which also raises the protocol version.
 apply "$root/patches/wine-hotfixes/pending/ntdll-server-answer-own-thread-queries-without-a-request.patch"
 tools/make_requests
+bash "$root/patches/armada/apply.sh"
